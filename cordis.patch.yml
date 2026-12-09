@@ -6,6 +6,6 @@
 #   generation:    true = Gemini may generate images/videos; saved to mediaDir (default ~/.gemini-enterprise/media)
 #   contextWindow: tokens DSH plans compaction around (default 1048576)
 - insert:
-    - id: gemini-enterprise
+    - id: gemini-enterprise-web
       name: 'dsh-web-gemini-enterprise'
       config: {}
