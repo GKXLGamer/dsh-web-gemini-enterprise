@@ -3,7 +3,7 @@
 # never into this file. Optional overrides for the profile patch:
 #   webSearch:     true (default) enables native Google Search (toolsSpec.webGroundingSpec) without tenant datastores
 #   grounding:     true also searches tenant datastores and the web
-#   generation:    true allows image and video generation, saved to mediaDir (default ~/.gemini-enterprise/media)
+#   generation:    true allows image and video generation, saved to mediaDir (default ~/.dsh/gemini-enterprise-web/media)
 #   contextWindow: token budget DSH plans compaction around (default 1048576)
 - insert:
     - id: gemini-enterprise-web

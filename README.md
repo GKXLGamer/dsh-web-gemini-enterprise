@@ -25,7 +25,7 @@ Read [INSTALLATION.md](./INSTALLATION.md) for OS dependency commands, `cordis.pa
 
 ## Quick start
 
-You need Node 20.3 or newer, DeepSeek Harness with a `web` profile, and a Chromium or Chrome binary. The plugin detects Chromium from system paths or the Playwright cache.
+You need Node 22 or newer, DeepSeek Harness with a `web` profile, and a Chromium or Chrome binary. The plugin detects Chromium from system paths or the Playwright cache.
 
 ### 1. Install Chromium
 
@@ -46,10 +46,10 @@ If Chromium is in a custom location, set `CHROMIUM_PATH=/path/to/chrome` or set 
 
 ### 2. Install the plugin
 
-Download `dsh-web-gemini-enterprise-*.tgz` from [GitHub Releases](https://github.com/GKXLGamer/dsh-web-gemini-enterprise/releases) and install it:
+Download `dsh-web-gemini-enterprise-<version>.tgz` from [GitHub Releases](https://github.com/GKXLGamer/dsh-web-gemini-enterprise/releases) and install it:
 
 ```sh
-dsh plugin --profile web add ./dsh-web-gemini-enterprise-*.tgz
+dsh plugin --profile web add ./dsh-web-gemini-enterprise-<version>.tgz
 ```
 
 Or build from source:
@@ -59,7 +59,7 @@ git clone https://github.com/GKXLGamer/dsh-web-gemini-enterprise.git
 cd dsh-web-gemini-enterprise
 npm install
 npm pack
-dsh plugin --profile web add ./dsh-web-gemini-enterprise-*.tgz
+dsh plugin --profile web add ./dsh-web-gemini-enterprise-<version>.tgz
 ```
 
 ## How to log in and obtain cookies

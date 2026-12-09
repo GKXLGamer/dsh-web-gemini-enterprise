@@ -6,12 +6,12 @@ This guide covers dependencies, installation, login methods, `cordis.patch.yml` 
 
 `dsh-web-gemini-enterprise` talks to a local Chromium or Chrome binary over raw Chrome DevTools Protocol using Node's built-in `WebSocket`. It does not need `ego-browser`, Puppeteer, or browser extensions.
 
-| Dependency                 | Requirement                          | Notes                                                                                                |
-| -------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| Node.js                    | 20.3 or newer, 22+ or 24 recommended | Bundled with DSH. Built-in `WebSocket` handles raw CDP.                                              |
-| DeepSeek Harness (`dsh`)   | `web` profile                        | Serves `dsh-web` and owns the `0600` credential store.                                               |
-| Chromium or Google Chrome  | Any recent binary                    | Used for embedded browser login and Tier 2 cookie refresh. Optional if you only use the cURL backup. |
-| `@deepseek-ai/schemastery` | Installed by `dsh plugin add`        | Only runtime npm dependency.                                                                         |
+| Dependency                 | Requirement                   | Notes                                                                                                |
+| -------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Node.js                    | 22 or newer (24 recommended)  | Bundled with DSH. Built-in `WebSocket` handles raw CDP.                                              |
+| DeepSeek Harness (`dsh`)   | `web` profile                 | Serves `dsh-web` and owns the `0600` credential store.                                               |
+| Chromium or Google Chrome  | Any recent binary             | Used for embedded browser login and Tier 2 cookie refresh. Optional if you only use the cURL backup. |
+| `@deepseek-ai/schemastery` | Installed by `dsh plugin add` | Only runtime npm dependency.                                                                         |
 
 ### Step 1: install Chromium
 
@@ -36,7 +36,7 @@ brew install --cask google-chrome
 
 1. `chromiumPath` in `cordis.patch.yml`, then the `CHROMIUM_PATH` or `CHROME_PATH` environment variables.
 2. Playwright caches at `PLAYWRIGHT_BROWSERS_PATH`, `~/.cache/ms-playwright`, and `/opt/ms-playwright`.
-3. System binaries at `/usr/local/bin/chromium`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`, `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, and macOS `/Applications` paths.
+3. System binaries at `~/.local/bin/chromium`, `/usr/local/bin/chromium`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`, `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, and macOS `/Applications` paths.
 
 If `dsh-web` runs as a dedicated service user on Ubuntu 24.04 and Chromium lives under `/opt/ms-playwright`, make the directory readable and executable with `sudo chmod -R a+rX /opt/ms-playwright`.
 
@@ -47,7 +47,7 @@ git clone https://github.com/GKXLGamer/dsh-web-gemini-enterprise.git
 cd dsh-web-gemini-enterprise
 npm install
 npm pack
-dsh plugin --profile web add ./dsh-web-gemini-enterprise-*.tgz
+dsh plugin --profile web add ./dsh-web-gemini-enterprise-<version>.tgz
 ```
 
 `dsh plugin add` caches tarballs by version number. Bump `version` in `package.json` before running `npm pack`, or run `dsh plugin --profile web remove dsh-web-gemini-enterprise` first. Check the installed version in `~/.dsh/profiles/web/node_modules/dsh-web-gemini-enterprise/package.json`.
@@ -107,7 +107,7 @@ Override optional settings in the profile's `cordis.patch.yml`:
     webSearch: true # enable native Google Search (webGroundingSpec) without enterprise datastores
     grounding: false # also search tenant datastores and web
     generation: false # allow Gemini image and video generation
-    mediaDir: ~/.gemini-enterprise/media
+    mediaDir: ~/.dsh/gemini-enterprise-web/media
     contextWindow: 1048576 # compaction threshold reported to DSH
     requestTimeoutMs: 300000
     autoRotateMs: 1500000 # 25 min HTTP RotateCookies interval, 0 disables timer
@@ -130,7 +130,7 @@ The plugin refreshes cookies in two tiers and keeps 0 MB of browser RAM at rest:
 | --------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | `content.thought: true`                                   | Model thoughts in the reasoning block                                         |
 | Planner narration before an agent step                    | Thinking                                                                      |
-| `` markers                                                | Bold title heading in thinking                                                |
+| Portal step-heading markup / `**...**` markers            | Bold title heading in thinking                                                |
 | `functionCall` (deduplicated)                             | Agent transfer, web search, or web fetch row                                  |
 | `textGroundingMetadata` (`references[]` and `segments[]`) | Expandable DSH `DisclosureRow` and `WebBlock` card with claim-mapped snippets |
 | Text after the last agent step                            | Final answer                                                                  |

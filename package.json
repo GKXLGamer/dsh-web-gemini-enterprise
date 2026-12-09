@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-gemini-enterprise",
-  "version": "1.0.7",
+  "version": "1.0.0",
   "description": "Gemini Enterprise as a native DeepSeek Harness LLM provider, with prompt-based tool calling.",
   "type": "module",
   "main": "lib/index.js",
@@ -19,7 +19,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.3"
+    "node": ">=22"
   },
   "dsh": {
     "bundle": {
@@ -49,7 +49,15 @@
   "scripts": {
     "check": "node --check lib/*.js && npm test",
     "test": "node --test test/*.test.js",
-    "prepare": "husky"
+    "prepare": "husky || true"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GKXLGamer/dsh-web-gemini-enterprise.git"
+  },
+  "homepage": "https://github.com/GKXLGamer/dsh-web-gemini-enterprise#readme",
+  "bugs": {
+    "url": "https://github.com/GKXLGamer/dsh-web-gemini-enterprise/issues"
   },
   "keywords": [
     "dsh",

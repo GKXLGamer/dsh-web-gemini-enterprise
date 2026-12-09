@@ -43,7 +43,7 @@ jobs:
       - name: Pack plugin tarball
         id: pack
         run: |
-          TARBALL="$(HUSKY=0 npm pack --silent | tail -n 1)"
+          TARBALL="$(npm pack --ignore-scripts --silent | tail -n 1)"
           sha256sum "${TARBALL}" > SHA256SUMS.txt
           echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
           ls -lh "${TARBALL}" SHA256SUMS.txt
@@ -55,9 +55,9 @@ jobs:
           TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${TARBALL}" SHA256SUMS.txt --clobber
-          else
-            gh release create "${TAG}" "${TARBALL}" SHA256SUMS.txt \
-              --title "${TAG}" \
-              --generate-notes
+            echo "Release ${TAG} already exists; refusing to overwrite published release artifacts." >&2
+            exit 1
           fi
+          gh release create "${TAG}" "${TARBALL}" SHA256SUMS.txt \
+            --title "${TAG}" \
+            --generate-notes

@@ -5,6 +5,7 @@ import {
   codeForStatus,
   credentialSummary,
   explainError,
+  isSafeExternalHttpsUrl,
   jsonArrayItems,
   makeAuth,
   mergeSetCookies,
@@ -40,6 +41,33 @@ describe('makeAuth', () => {
     assert.equal(cap.configId, '11111111-2222-3333-4444-555555555555')
     assert.equal(cap.headers['x-goog-authuser'], '3')
     assert.equal(cap.cookie, 'SAPISID=abc; HSID=def')
+    assert.equal(cap.portal, FAKE_PORTAL)
+  })
+
+  it('rejects whitespace-only credentials, http://, and private/loopback portalUrl', () => {
+    assert.throws(
+      () => makeAuth({ apiKey: '   ', cookie: FULL_COOKIE, portalUrl: FAKE_PORTAL }),
+      (err) => err.code === 'MISSING_CREDENTIAL'
+    )
+    assert.throws(
+      () =>
+        makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: 'http://portal.example.com/u/0/home/cid/1111' }),
+      (err) => err.code === 'INVALID_CREDENTIAL'
+    )
+    assert.throws(
+      () => makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: 'https://127.0.0.1/u/0/home/cid/1111' }),
+      (err) => err.code === 'INVALID_CREDENTIAL'
+    )
+  })
+
+  it('isSafeExternalHttpsUrl allows public HTTPS and blocks HTTP and local/private hosts', () => {
+    assert.equal(isSafeExternalHttpsUrl('https://portal.example.com/u/0/home'), true)
+    assert.equal(isSafeExternalHttpsUrl('http://portal.example.com/u/0/home'), false)
+    assert.equal(isSafeExternalHttpsUrl('https://localhost/foo'), false)
+    assert.equal(isSafeExternalHttpsUrl('https://127.0.0.1:3080/'), false)
+    assert.equal(isSafeExternalHttpsUrl('https://169.254.169.254/latest/meta-data'), false)
+    assert.equal(isSafeExternalHttpsUrl('https://10.0.0.1/'), false)
+    assert.equal(isSafeExternalHttpsUrl('https://[::1]/'), false)
   })
 
   it('throws MISSING_CREDENTIAL when required inputs are absent', () => {
