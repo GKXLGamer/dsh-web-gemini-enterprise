@@ -34,7 +34,10 @@ function makeCdpFetch({ targets = [], openOk = true } = {}) {
     }
     if (url.includes('/json/new?')) {
       openedUrls.push({ url, method: init?.method })
-      return { ok: openOk, json: async () => ({}) }
+      return {
+        ok: openOk,
+        json: async () => ({ type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/new-1' }),
+      }
     }
     return { ok: false, status: 404, json: async () => ({}) }
   }
@@ -235,6 +238,52 @@ describe('syncFromBrowser', () => {
         connectCdp: async () => fakeCdp,
       })
       assert.equal(res.ok, true)
+      assert.equal(res.apiKey, FAKE_KEY)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('injects saved cookies into a newly opened tab and logs in without manual sign-in', async () => {
+    const dir = makeTempState()
+    try {
+      const { fetchImpl, openedUrls } = makeCdpFetch({
+        targets: [{ type: 'page', url: 'https://example.com', webSocketDebuggerUrl: 'ws://p1' }],
+      })
+      const calls = []
+      let navigated = false
+      const fakeCdp = {
+        send: async (method, params) => {
+          calls.push(method)
+          if (method === 'Page.navigate') {
+            navigated = true
+            return {}
+          }
+          if (method === 'Runtime.evaluate' && params.expression === 'window.location.href') {
+            return { result: { value: navigated ? PORTAL_URL : 'about:blank' } }
+          }
+          if (method === 'Runtime.evaluate') return { result: { value: FAKE_KEY } }
+          if (method === 'Network.getAllCookies') return { cookies: VALID_CDP_COOKIES }
+          return {}
+        },
+        once: async () => ({}),
+        on: () => () => {},
+        close: () => {},
+      }
+      const res = await syncFromBrowser({
+        stateDir: dir,
+        portalUrl: PORTAL_URL,
+        seedCookie: 'SID=s1; HSID=h1; SSID=ss1; SAPISID=sap1; __Secure-1PSID=p1',
+        openIfMissing: true,
+        fetchImpl,
+        connectCdp: async () => fakeCdp,
+      })
+      assert.equal(openedUrls.length, 1)
+      assert.ok(calls.includes('Network.setCookies'))
+      assert.ok(calls.includes('Page.navigate'))
+      assert.equal(res.ok, true)
+      assert.equal(res.seeded, true)
+      assert.equal(res.portalUrl, PORTAL_URL)
       assert.equal(res.apiKey, FAKE_KEY)
     } finally {
       rmSync(dir, { recursive: true, force: true })
