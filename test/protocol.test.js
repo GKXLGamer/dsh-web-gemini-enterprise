@@ -1,0 +1,148 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  deltaPrompt,
+  fullPrompt,
+  parseReply,
+  pruneSchema,
+  reframe,
+  renderMessages,
+  toolsDeltaNote,
+} from '../lib/protocol.js'
+
+const SAMPLE_TOOLS = [
+  {
+    name: 'read',
+    description: 'Read a file',
+    parameters: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      title: 'ReadArgs',
+      type: 'object',
+      additionalProperties: true,
+      required: [],
+      properties: {
+        file_path: { type: 'string', title: 'Path' },
+      },
+    },
+  },
+  {
+    name: 'bash',
+    description: 'Run a shell command',
+    parameters: {
+      type: 'object',
+      required: ['command'],
+      properties: { command: { type: 'string' } },
+    },
+  },
+]
+
+describe('pruneSchema & toolsDeltaNote', () => {
+  it('strips non-behavioral JSON schema metadata', () => {
+    const pruned = pruneSchema(SAMPLE_TOOLS[0].parameters)
+    assert.deepEqual(pruned, {
+      type: 'object',
+      properties: { file_path: { type: 'string' } },
+    })
+  })
+
+  it('emits compact deltas when tools are added, updated, or removed', () => {
+    const prev = { read: 'h1', old_tool: 'h2' }
+    const curr = { read: 'h1', bash: 'h3' }
+    const note = toolsDeltaNote(SAMPLE_TOOLS, prev, curr)
+    assert.match(note, /Added or updated:/)
+    assert.match(note, /"name":"bash"/)
+    assert.doesNotMatch(note, /"name":"read"/)
+    assert.match(note, /Removed: old_tool/)
+  })
+})
+
+describe('fullPrompt & deltaPrompt', () => {
+  it('builds a full prompt with preamble, instructions, tool specs, and conversation', () => {
+    const msgs = [
+      { role: 'system', content: 'Be concise.' },
+      { role: 'user', content: 'Check package.json' },
+    ]
+    const out = fullPrompt(msgs, SAMPLE_TOOLS, 'Extra system.')
+    assert.match(out, /I'm running DeepSeek Harness/)
+    assert.match(out, /# My harness instructions/)
+    assert.match(out, /Extra system\.\n\nBe concise\./)
+    assert.match(out, /## Available tools/)
+    assert.match(out, /<user>\nCheck package\.json\n<\/user>/)
+  })
+
+  it('appends one-line reminder on follow-ups unless reframe note is already present', () => {
+    const history = [
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.js"}' }],
+      },
+    ]
+    const delta = [{ role: 'tool', toolCallId: 'c1', content: 'file body', isError: false }]
+
+    const normal = deltaPrompt(delta, history, SAMPLE_TOOLS)
+    assert.match(normal, /<tool_result id="c1" name="read">/)
+    assert.match(normal, /My tool calls still run on my machine/)
+
+    const reframed = deltaPrompt(delta, history, SAMPLE_TOOLS, [reframe(SAMPLE_TOOLS)])
+    assert.match(reframed, /Reminder of my first message/)
+    assert.doesNotMatch(reframed, /My tool calls still run on my machine/)
+  })
+
+  it('renders user messages containing only tool-results without extra <user> wrapper', () => {
+    const rendered = renderMessages([
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'bash', arguments: '{"command":"pwd"}' }] },
+      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'c2', content: '/tmp', isError: false }] },
+    ])
+    assert.doesNotMatch(rendered, /<user>/)
+    assert.match(rendered, /<tool_result id="c2" name="bash">\n\/tmp\n<\/tool_result>/)
+  })
+})
+
+describe('parseReply', () => {
+  it('parses multiple <tool_call> blocks and preserves surrounding text', () => {
+    const reply =
+      'Checking now.\n<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>\n<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>'
+    const { text, calls } = parseReply(reply)
+    assert.equal(text, 'Checking now.')
+    assert.equal(calls.length, 2)
+    assert.equal(calls[0].name, 'read')
+    assert.equal(calls[1].name, 'bash')
+    assert.deepEqual(JSON.parse(calls[0].arguments), { file_path: 'a.js' })
+  })
+
+  it('keeps </tool_call> inside argument strings intact', () => {
+    const reply = '<tool_call>{"name":"write","arguments":{"content":"example: <tool_call>{}</tool_call>"}}</tool_call>'
+    const { text, calls } = parseReply(reply)
+    assert.equal(text, '')
+    assert.equal(calls.length, 1)
+    assert.equal(JSON.parse(calls[0].arguments).content, 'example: <tool_call>{}</tool_call>')
+  })
+
+  it('repairs unescaped newlines inside JSON string arguments', () => {
+    const reply = '<tool_call>{"name":"write","arguments":{"content":"line1\nline2"}}</tool_call>'
+    const { calls } = parseReply(reply)
+    assert.equal(calls.length, 1)
+    assert.equal(JSON.parse(calls[0].arguments).content, 'line1\nline2')
+  })
+
+  it('unescapes HTML-escaped &lt;tool_call&gt; spans', () => {
+    const reply =
+      '&lt;tool_call&gt;{&quot;name&quot;:&quot;read&quot;,&quot;arguments&quot;:{&quot;file_path&quot;:&quot;README.md&quot;}}&lt;/tool_call&gt;'
+    const { calls } = parseReply(reply)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'read')
+    assert.deepEqual(JSON.parse(calls[0].arguments), { file_path: 'README.md' })
+  })
+
+  it('accepts bare JSON fallback only when tool name is in known set', () => {
+    const bare = '```json\n{"name":"bash","arguments":{"command":"echo hi"}}\n```'
+    const hit = parseReply(bare, new Set(['bash']))
+    assert.equal(hit.text, '')
+    assert.equal(hit.calls.length, 1)
+    assert.equal(hit.calls[0].name, 'bash')
+
+    const miss = parseReply(bare, new Set(['read']))
+    assert.equal(miss.calls.length, 0)
+    assert.match(miss.text, /"name":"bash"/)
+  })
+})

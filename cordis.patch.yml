@@ -1,0 +1,11 @@
+# Inserts the plugin row. API key, cookie and portal URL are set on the settings page
+# (More → Settings → Gemini Enterprise); key and cookie go to DSH's
+# secret store, never into this file. Other options (override in the profile's patch):
+#   webSearch:     true (default) = enable native Google Search (toolsSpec.webGroundingSpec) without tenant datastores
+#   grounding:     true = also search the tenant's datastores + web, like the portal
+#   generation:    true = Gemini may generate images/videos; saved to mediaDir (default ~/.gemini-enterprise/media)
+#   contextWindow: tokens DSH plans compaction around (default 1048576)
+- insert:
+    - id: gemini-enterprise
+      name: 'dsh-web-gemini-enterprise'
+      config: {}
