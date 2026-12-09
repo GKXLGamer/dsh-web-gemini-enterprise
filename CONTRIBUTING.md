@@ -42,6 +42,15 @@ This repository uses Husky, `lint-staged`, and Prettier:
 - Every commit formats staged files with Prettier via `npx lint-staged` and runs `npm run check`.
 - Never commit live cookies, `AIza` keys, cURL dumps, or tenant portal URLs. Tests must use synthetic fixtures.
 
+## Publishing a release
+
+GitHub Actions builds and attaches the `.tgz` tarball and `SHA256SUMS.txt` to a GitHub Release when you push a matching `v*` tag or run the Release workflow manually:
+
+```sh
+npm version patch   # bumps package.json and creates the vX.Y.Z tag
+git push origin main --follow-tags
+```
+
 ## Issues and pull requests
 
 1. Check existing GitHub issues before opening a new one.

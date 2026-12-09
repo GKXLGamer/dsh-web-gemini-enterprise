@@ -44,7 +44,15 @@ brew install --cask google-chrome
 
 If Chromium is in a custom location, set `CHROMIUM_PATH=/path/to/chrome` or set `chromiumPath` in `cordis.patch.yml`.
 
-### 2. Clone, pack, and install
+### 2. Install the plugin
+
+Download `dsh-web-gemini-enterprise-*.tgz` from [GitHub Releases](https://github.com/GKXLGamer/dsh-web-gemini-enterprise/releases) and install it:
+
+```sh
+dsh plugin --profile web add ./dsh-web-gemini-enterprise-*.tgz
+```
+
+Or build from source:
 
 ```sh
 git clone https://github.com/GKXLGamer/dsh-web-gemini-enterprise.git
