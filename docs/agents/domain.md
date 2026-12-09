@@ -20,7 +20,7 @@ This is a **single-context** repo: one `GLOSSARY.md` and one `docs/adr/` at the 
 ├── docs/adr/
 │   ├── 0001-example-decision.md
 │   └── 0002-another-decision.md
-├── lib/            ← all plugin code (index.js, wire.js, protocol.js, client.js, browser-auth.js, browser-refresh.js, remote.js)
+├── lib/            ← all plugin code (index.js, wire.js, protocol.js, client.js, live-browser.js, browser-refresh.js, remote.js)
 └── test/
 ```
 

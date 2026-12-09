@@ -8,8 +8,8 @@
 | `lib/protocol.js`        | Prompt-based tool-calling protocol: transcript rendering, schema pruning, tool deltas, `<tool_call>` parser                                                                            |
 | `lib/index.js`           | Cordis plugin entry, `Config` schema, `GeminiEnterpriseAdapter`, session persistence, two-tier cookie refresh orchestration                                                            |
 | `lib/client.js`          | Browser module (`window.__ModuleLoader__.load`): Settings page, one-paste import, native `DisclosureRow` + `WebBlock` grounding renderer (hand-written, no bundler)                    |
-| `lib/browser-auth.js`    | CDP credential sync from DSH `ego-browser` or a local Chrome `--remote-debugging-port` endpoint                                                                                        |
-| `lib/remote.js`          | Typert Remote service (`geminiEnterprise/browserStatus`, `geminiEnterprise/browserSync`)                                                                                               |
+| `lib/live-browser.js`    | Interactive embedded Chromium session over raw CDP (screencast frames, mouse/keyboard input, auto-auth capture)                                                                        |
+| `lib/remote.js`          | Typert Remote service (`geminiEnterpriseWeb/browserStart`, `browserFrame`, `browserInput`, `browserStop`)                                                                              |
 | `lib/browser-refresh.js` | On-demand headless Chromium cookie refresh over raw CDP (`WebSocket`)                                                                                                                  |
 | `test/`                  | Unit tests using Node's built-in `node:test` runner                                                                                                                                    |
 
