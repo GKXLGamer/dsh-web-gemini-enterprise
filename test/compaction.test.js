@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { GeminiEnterpriseAdapter } from '../lib/index.js'
+import { GeminiEnterpriseAdapter, estTokens, resolveCompactThreshold } from '../lib/index.js'
 import { COMPACT_PROMPT, compactedPrompt } from '../lib/protocol.js'
 import { makeAuth } from '../lib/wire.js'
 
@@ -31,6 +31,29 @@ async function collect(gen) {
   return chunks
 }
 
+describe('estTokens & resolveCompactThreshold', () => {
+  it('weights ASCII prose, code punctuation, CJK, and uploaded images accurately', () => {
+    assert.equal(estTokens(''), 0)
+    assert.equal(estTokens('a'.repeat(40)), 10) // 40 * 0.25
+    assert.equal(estTokens('{}[]():;,"'), 5) // 10 * 0.5
+    assert.equal(estTokens('中文测试'.repeat(5)), 13) // 20 * 0.65
+    assert.equal(estTokens('hi', 2), 1 + 2 * 258)
+    assert.equal(estTokens('hi', NaN), 1)
+  })
+
+  it('resolves ratios (0-1], absolute token counts (>1), and disabled (<=0 / NaN / boolean / empty)', () => {
+    assert.equal(resolveCompactThreshold(0.3, 1_000_000), 300_000)
+    assert.equal(resolveCompactThreshold(1, 500_000), 500_000)
+    assert.equal(resolveCompactThreshold(250_000, 1_048_576), 250_000)
+    assert.equal(resolveCompactThreshold(0, 1_048_576), 0)
+    assert.equal(resolveCompactThreshold(-5, 1_048_576), 0)
+    assert.equal(resolveCompactThreshold('bad', 1_048_576), 0)
+    assert.equal(resolveCompactThreshold('', 1_048_576), 0)
+    assert.equal(resolveCompactThreshold(true, 1_048_576), 0)
+    assert.equal(resolveCompactThreshold(0.3, 0), 0)
+  })
+})
+
 describe('compactedPrompt', () => {
   it('includes summary, recent messages with resolved tool names, and tool specs', () => {
     const all = [
@@ -57,7 +80,7 @@ describe('compactedPrompt', () => {
 })
 
 describe('GeminiEnterpriseAdapter auto-compaction', () => {
-  it('summarizes existing session and moves to a fresh Google session once compactAtTokens is reached', async () => {
+  it('summarizes existing session and rolls over using ratio threshold', async () => {
     let sessionSeq = 0
     const calls = []
     const fetchImpl = async (url, init) => {
@@ -83,12 +106,13 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       throw new Error(`unexpected url: ${url}`)
     }
 
+    // contextWindow=200 * compactThreshold=0.25 => triggers at 50 tokens
     const adapter = new GeminiEnterpriseAdapter(
       {
         providerId: 'gemini-enterprise-web',
         webSearch: true,
-        contextWindow: 1_048_576,
-        compactAtTokens: 50,
+        contextWindow: 200,
+        compactThreshold: 0.25,
         requestTimeoutMs: 30_000,
         timeZone: 'UTC',
         browserRefresh: false,
@@ -96,14 +120,12 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
     )
 
-    // Turn 1: creates s-1
     const t1Msgs = [{ role: 'user', content: 'A'.repeat(240) }]
     const t1 = await collect(adapter.stream({ sessionId: 'chat-1', messages: t1Msgs, tools: [] }))
     const t1Text = t1.find((c) => c.type === 'text-delta')?.text
     assert.equal(t1Text, 'Reply #1')
     assert.equal(sessionSeq, 1)
 
-    // Turn 2: exceeds compactAtTokens (50) -> summarizes on s-1, creates s-2, runs Turn 2 on s-2
     const t2Msgs = [
       ...t1Msgs,
       { role: 'assistant', content: [{ type: 'text', text: t1Text }] },
@@ -114,11 +136,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
 
     const assists = calls.filter((c) => c.kind === 'streamAssist')
     assert.equal(assists.length, 3)
-    // Call 2 is the summary call on the old session s-1 with webSearch disabled
     assert.equal(assists[1].session, 'collections/default_collection/sessions/s-1')
     assert.equal(assists[1].prompt, COMPACT_PROMPT)
     assert.equal(assists[1].toolsSpec, undefined)
-    // Call 3 is the actual Turn 2 on the fresh session s-2 carrying the summary + latest user message
     assert.equal(assists[2].session, 'collections/default_collection/sessions/s-2')
     assert.match(assists[2].prompt, /Summary: user is building feature X in src\/app\.js\./)
     assert.match(assists[2].prompt, /Next step please/)
@@ -129,10 +149,21 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       .map((c) => c.text)
       .join('')
     assert.match(reasoning, /Auto-compacted session/)
+    const reasoningEnd = t2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
+    assert.match(reasoningEnd?.block?.text ?? '', /Auto-compacted session/)
     assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'Reply #3')
+
+    // Turn 3 reuses s-2 without re-compacting (anti-loop compactFloor protects even with low threshold)
+    const t3Msgs = [
+      ...t2Msgs,
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply #3' }] },
+      { role: 'user', content: 'Follow up' },
+    ]
+    await collect(adapter.stream({ sessionId: 'chat-1', messages: t3Msgs, tools: [] }))
+    assert.equal(sessionSeq, 2)
   })
 
-  it('falls back to a fresh fullPrompt session if summarization fails', async () => {
+  it('supports exact token threshold (>1) and falls back to fullPrompt if summarization fails', async () => {
     let sessionSeq = 0
     const assistSessions = []
     const fetchImpl = async (url, init) => {
@@ -157,7 +188,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
         providerId: 'gemini-enterprise-web',
         webSearch: false,
         contextWindow: 1_048_576,
-        compactAtTokens: 20,
+        compactThreshold: 20,
         requestTimeoutMs: 30_000,
         timeZone: 'UTC',
         browserRefresh: false,
@@ -178,7 +209,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered')
   })
 
-  it('does not compact when compactAtTokens is 0', async () => {
+  it('does not compact when compactThreshold is 0', async () => {
     let sessionSeq = 0
     const fetchImpl = async (url) => {
       if (url.includes('widgetCreateSession')) {
@@ -192,7 +223,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
         providerId: 'gemini-enterprise-web',
         webSearch: false,
         contextWindow: 1_048_576,
-        compactAtTokens: 0,
+        compactThreshold: 0,
         requestTimeoutMs: 30_000,
         timeZone: 'UTC',
         browserRefresh: false,
@@ -208,5 +239,79 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     ]
     await collect(adapter.stream({ sessionId: 'chat-3', messages: m2, tools: [] }))
     assert.equal(sessionSeq, 1)
+  })
+
+  it('retains preceding assistant tool-call when compacting on a tool-result turn and supports AUTH retry after summary', async () => {
+    let sessionSeq = 0
+    let createAuthFailedOnce = false
+    const assistPrompts = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('RotateCookies')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { getSetCookie: () => ['SIDCC=rotated1; Path=/'] },
+          text: async () => '',
+        }
+      }
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        if (sessionSeq === 1 && !createAuthFailedOnce) {
+          createAuthFailedOnce = true
+          return { ok: false, status: 401, text: async () => '{"error":{"message":"UNAUTHENTICATED"}}' }
+        }
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const text = body.streamAssistRequest.query.parts[0].text
+        assistPrompts.push(text)
+        if (text === COMPACT_PROMPT) return sseResponse('Summary: reading config.')
+        if (assistPrompts.length === 1) {
+          return sseResponse('<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>')
+        }
+        return sseResponse('All done')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 40,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const tools = [
+      {
+        name: 'read',
+        description: 'Read',
+        parameters: { type: 'object', properties: { file_path: { type: 'string' } } },
+      },
+    ]
+    const m1 = [{ role: 'user', content: 'X'.repeat(200) }]
+    const t1 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m1, tools }))
+    const tc = t1.find((c) => c.type === 'tool-call-delta')
+    assert.ok(tc)
+
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'tool-call', id: tc.id, name: 'read', arguments: tc.argumentsDelta }] },
+      { role: 'tool', toolCallId: tc.id, content: 'file-contents', isError: false },
+    ]
+    const t2 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m2, tools }))
+    assert.equal(createAuthFailedOnce, true)
+    assert.equal(sessionSeq, 2)
+    assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'All done')
+    // Compacted prompt includes the preceding assistant tool-call AND tool-result
+    const compacted = assistPrompts.at(-1)
+    assert.match(compacted, /Summary: reading config\./)
+    assert.match(compacted, /<tool_call>/)
+    assert.match(compacted, /<tool_result id=/)
   })
 })
