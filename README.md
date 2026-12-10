@@ -13,10 +13,10 @@ flowchart LR
 ```
 
 - **Prompt tool protocol.** `lib/protocol.js` encodes DSH messages and tool schemas so Gemini emits `<tool_call>` blocks executed by DSH's own tool runner and sandbox.
-- **Session reuse.** `lib/index.js` creates a Google session on turn 1 and sends only deltas afterward, persisting across compaction and restarts.
+- **Session reuse & auto-compaction.** `lib/index.js` creates a Google session on turn 1, sends only deltas afterward, and auto-summarizes into a fresh Google session at `compactThreshold` (default `0.3`, or on demand via `/gecompact`).
 - **Widget API & native Google Search.** `lib/wire.js` posts to `discoveryengine.clients6.google.com` with `SAPISIDHASH`. `webSearch: true` (default) enables `toolsSpec.webGroundingSpec` and renders sources in DSH `DisclosureRow` and `WebBlock` cards.
 - **Embedded Chromium login & 2-tier cookie refresh.** Sign in inside Settings (`/geweb`) over raw CDP using Node's built-in `WebSocket` (0 MB browser RAM at rest), or paste a DevTools cURL command in the backup dropdown. HTTP `RotateCookies` runs every 25 minutes, with on-demand headless Chromium fallback on `401 AUTH`.
-- **Multimodal & portal sync.** Uploads DSH image blocks into the Google session, loads the tenant's model picker, and syncs session titles.
+- **Multimodal & portal models.** Uploads DSH image blocks into the Google session and populates DSH's model picker from the tenant portal.
 
 ## Quick start
 

@@ -76,13 +76,13 @@ Expand the backup dropdown below the Native Google Search toggle:
 - **Copy as cURL (bash).** In Chrome/Edge, open your portal, press F12 → **Network**, filter by `discoveryengine`, and send a message. Right-click any `discoveryengine.clients6.google.com` request → **Copy → Copy as cURL (bash)**, and paste into the import box. Saves automatically on paste.
 - **Manual fields.** Edit API key, Cookie, and Portal URL directly and click **Save**.
 
-| Field                  | Value                                                                                                                                                          | Storage                                                |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| API key                | `?key=AIza...` from a `discoveryengine` request                                                                                                                | DSH credential store (`GEMINI_ENTERPRISE_WEB_API_KEY`) |
-| Cookie                 | Full `Cookie` header (with or without `Cookie:`)                                                                                                               | DSH credential store (`GEMINI_ENTERPRISE_WEB_COOKIE`)  |
-| Portal URL             | `https://<your-portal-host>/u/0/home/cid/<configId>`                                                                                                           | `cordis.patch.yml` (`portalUrl`)                       |
-| Native Google Search   | Toggle above backup dropdown (default on)                                                                                                                      | `cordis.patch.yml` (`webSearch`)                       |
-| Auto-compact threshold | Ratio of `contextWindow` (`0`–`1`, default `0.3` = 30%) or exact token cap (`>1`, e.g. `300000`); `0` disables. Run `/gecompact` in chat to compact on demand. | `cordis.patch.yml` (`compactThreshold`)                |
+| Field                  | Value                                                                                                                                                                     | Storage                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| API key                | `?key=AIza...` from a `discoveryengine` request                                                                                                                           | DSH credential store (`GEMINI_ENTERPRISE_WEB_API_KEY`) |
+| Cookie                 | Full `Cookie` header (with or without `Cookie:`)                                                                                                                          | DSH credential store (`GEMINI_ENTERPRISE_WEB_COOKIE`)  |
+| Portal URL             | `https://<your-portal-host>/u/0/home/cid/<configId>`                                                                                                                      | `cordis.patch.yml` (`portalUrl`)                       |
+| Native Google Search   | Toggle above backup dropdown (default on)                                                                                                                                 | `cordis.patch.yml` (`webSearch`)                       |
+| Auto-compact threshold | Ratio of `contextWindow` (`0`–`1`, default `0.3` = 30%) or positive integer token cap (`>1`, e.g. `300000`); `0` disables. Run `/gecompact` in chat to compact on demand. | `cordis.patch.yml` (`compactThreshold`)                |
 
 When no secret is stored, the plugin falls back to `GEMINI_ENTERPRISE_WEB_API_KEY` and `GEMINI_ENTERPRISE_WEB_COOKIE` environment variables. Treat cURL commands and `Cookie` headers like passwords.
 
@@ -135,7 +135,7 @@ Optional overrides in the profile's `cordis.patch.yml`:
 | `AUTH` (`API_KEY_INVALID` / `BLOCKED`) | Key is from another service; sign in via `/geweb` or paste a fresh 39-char `AIza` key.                            |
 | `AUTH` / `401` / `UNAUTHENTICATED`     | Cookie expired or missing `HttpOnly` cookies (`HSID`, `SSID`, `__Secure-1PSID`); re-sign in via `/geweb` or cURL. |
 | `AUTH` (`403`)                         | Account `/u/N/` lacks access to `/cid/...`; check your portal URL.                                                |
-| `INVALID_REQUEST` (HTTP 400)           | Inspect response text; lower `contextWindow` if the query is too long.                                            |
+| `INVALID_REQUEST` (HTTP 400)           | Inspect response text; if the query is too long, run `/gecompact` or lower `compactThreshold` / `contextWindow`.  |
 | `UPSTREAM` (`SKIPPED` / `FAILED`)      | Google declined to answer; check the skip reason in the error message.                                            |
 
 Auth errors log a redacted credential summary (cookie names, count, last 4 chars of key) to `journalctl -u dsh-web | grep gemini-enterprise`.
