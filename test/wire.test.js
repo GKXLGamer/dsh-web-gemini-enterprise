@@ -5,11 +5,13 @@ import {
   codeForStatus,
   credentialSummary,
   explainError,
+  formatCookies,
+  isGoogleHost,
   isSafeExternalHttpsUrl,
   jsonArrayItems,
   makeAuth,
   mergeSetCookies,
-  parseAssistResponse,
+  parseCookies,
   parsePortalModels,
   sapisidHash,
   streamAssist,
@@ -30,7 +32,15 @@ const FULL_COOKIE = [
   '__Secure-3PAPISID=ap3',
 ].join('; ')
 
-describe('makeAuth', () => {
+const chunk = (replies, { state = 'IN_PROGRESS', model } = {}) => ({
+  streamAssistResponse: {
+    ...(model ? { modelInfo: { model } } : {}),
+    answer: { state, replies },
+  },
+})
+const fcReply = (id, name, args) => ({ functionCall: { functionId: id, functionName: name, args } })
+
+describe('makeAuth & host/cookie helpers', () => {
   it('extracts key, configId, authUser and normalizes multi-line cookies', () => {
     const cap = makeAuth({
       apiKey: `https://discoveryengine.clients6.google.com/foo?key=${FAKE_KEY}&alt=json`,
@@ -62,12 +72,43 @@ describe('makeAuth', () => {
 
   it('isSafeExternalHttpsUrl allows public HTTPS and blocks HTTP and local/private hosts', () => {
     assert.equal(isSafeExternalHttpsUrl('https://portal.example.com/u/0/home'), true)
-    assert.equal(isSafeExternalHttpsUrl('http://portal.example.com/u/0/home'), false)
-    assert.equal(isSafeExternalHttpsUrl('https://localhost/foo'), false)
-    assert.equal(isSafeExternalHttpsUrl('https://127.0.0.1:3080/'), false)
-    assert.equal(isSafeExternalHttpsUrl('https://169.254.169.254/latest/meta-data'), false)
-    assert.equal(isSafeExternalHttpsUrl('https://10.0.0.1/'), false)
-    assert.equal(isSafeExternalHttpsUrl('https://[::1]/'), false)
+    for (const bad of [
+      'http://portal.example.com/u/0/home',
+      'https://localhost/foo',
+      'https://sub.localhost/foo',
+      'https://127.0.0.1:3080/',
+      'https://169.254.169.254/latest/meta-data',
+      'https://10.0.0.1/',
+      'https://172.16.0.1/',
+      'https://192.168.1.1/',
+      'https://[::1]/',
+      'https://[fe80::1]/',
+      'https://[fc00::1]/',
+      'https://[::ffff:127.0.0.1]/',
+    ]) {
+      assert.equal(isSafeExternalHttpsUrl(bad), false, bad)
+    }
+  })
+
+  it('isGoogleHost matches google.com / googleapis.com and subdomains only', () => {
+    assert.equal(isGoogleHost('google.com'), true)
+    assert.equal(isGoogleHost('discoveryengine.clients6.google.com'), true)
+    assert.equal(isGoogleHost('storage.googleapis.com.'), true)
+    assert.equal(isGoogleHost('evilgoogle.com'), false)
+    assert.equal(isGoogleHost('google.com.evil.com'), false)
+  })
+
+  it('parseCookies and formatCookies round-trip cookie headers', () => {
+    const map = parseCookies('SID=s=1; HSID=h2; badentry; SAPISID=sap3')
+    assert.deepEqual(
+      [...map.entries()],
+      [
+        ['SID', 's=1'],
+        ['HSID', 'h2'],
+        ['SAPISID', 'sap3'],
+      ]
+    )
+    assert.equal(formatCookies(map), 'SID=s=1; HSID=h2; SAPISID=sap3')
   })
 
   it('throws MISSING_CREDENTIAL when required inputs are absent', () => {
@@ -79,12 +120,7 @@ describe('makeAuth', () => {
 
   it('throws INVALID_CREDENTIAL when portalUrl lacks /cid/', () => {
     assert.throws(
-      () =>
-        makeAuth({
-          apiKey: FAKE_KEY,
-          cookie: FULL_COOKIE,
-          portalUrl: `${FAKE_ORIGIN}/u/0/home`,
-        }),
+      () => makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: `${FAKE_ORIGIN}/u/0/home` }),
       (err) => err.code === 'INVALID_CREDENTIAL'
     )
   })
@@ -134,6 +170,15 @@ describe('codeForStatus & explainError', () => {
     const u = explainError(401, '{"error":{"message":"UNAUTHENTICATED"}}', cap)
     assert.equal(u.auth, true)
     assert.match(u.fix, /missing .*HSID/)
+
+    const xssi = explainError(
+      403,
+      ')]}\'\n[{"error":{"message":"blocked","details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}]',
+      cap
+    )
+    assert.equal(xssi.auth, true)
+    assert.equal(xssi.said, 'blocked')
+    assert.match(xssi.fix, /API_KEY_SERVICE_BLOCKED/)
   })
 })
 
@@ -141,8 +186,7 @@ describe('parsePortalModels & jsonArrayItems', () => {
   it('extracts resolvedModels from escaped portal HTML', () => {
     const html =
       'prefix \\"resolvedModels\\":[{\\"displayName\\":\\"Auto\\"},{\\"modelId\\":\\"gemini-4-neon\\",\\"displayName\\":\\"Gemini 4 Neon\\",\\"description\\":\\"Fast\\"}] suffix'
-    const models = parsePortalModels(html)
-    assert.deepEqual(models, [
+    assert.deepEqual(parsePortalModels(html), [
       { id: 'auto', name: 'Auto' },
       { id: 'gemini-4-neon', name: 'Gemini 4 Neon', description: 'Fast' },
     ])
@@ -162,90 +206,57 @@ describe('parsePortalModels & jsonArrayItems', () => {
 
 describe('AssistAccumulator & textGroundingMetadata', () => {
   it('extracts textGroundingMetadata references + segments into snippets without misclassifying answer text', () => {
-    const fixture = [
-      {
-        streamAssistResponse: {
-          modelInfo: { model: 'gemini-4-neon' },
-          answer: {
-            state: 'IN_PROGRESS',
-            replies: [
-              {
-                groundedContent: {
-                  content: { thought: true, text: '**Checking release notes**\nLooking up the latest version.' },
-                },
-              },
-              {
-                functionCall: {
-                  functionId: 'fc-1',
-                  functionName: 'google_search_tool',
-                  args: { queries: ['node 22 lts release'] },
-                },
-              },
-            ],
+    const searchFc = fcReply('fc-1', 'google_search_tool', { queries: ['node 22 lts release'] })
+    const chunks = [
+      chunk(
+        [
+          {
+            groundedContent: {
+              content: { thought: true, text: '**Checking release notes**\nLooking up the latest version.' },
+            },
           },
-        },
-      },
-      {
-        streamAssistResponse: {
-          answer: {
-            state: 'IN_PROGRESS',
-            replies: [{ groundedContent: { content: { text: 'Node.js 22 entered Active LTS in October 2024.' } } }],
-          },
-        },
-      },
-      {
-        // Final chunk repeats functionCall and delivers textGroundingMetadata after answer text
-        streamAssistResponse: {
-          answer: {
-            state: 'SUCCEEDED',
-            replies: [
-              {
-                functionCall: {
-                  functionId: 'fc-1',
-                  functionName: 'google_search_tool',
-                  args: { queries: ['node 22 lts release'] },
-                },
-              },
-              {
-                groundedContent: {
-                  textGroundingMetadata: {
-                    webSearchQueries: ['node 22 lts release'],
-                    references: [
-                      {
-                        documentMetadata: {
-                          title: 'Node.js 22 LTS Release',
-                          uri: 'https://nodejs.org/en/blog/release/v22.11.0',
-                          domain: 'nodejs.org',
-                        },
-                      },
-                      {
-                        documentMetadata: {
-                          title: 'Node.js Release Schedule',
-                          uri: 'https://github.com/nodejs/release',
-                          domain: 'github.com',
-                        },
-                      },
-                    ],
-                    segments: [
-                      {
-                        text: '**Node.js 22.11.0** entered Active LTS on October 29, 2024.',
-                        referenceIndices: [0],
-                      },
-                      {
-                        text: 'Maintenance LTS runs through April 2027.',
-                        referenceIndices: [1],
-                      },
-                    ],
+          searchFc,
+        ],
+        { model: 'gemini-4-neon' }
+      ),
+      chunk([{ groundedContent: { content: { text: 'Node.js 22 entered Active LTS in October 2024.' } } }]),
+      chunk(
+        [
+          searchFc,
+          {
+            groundedContent: {
+              textGroundingMetadata: {
+                webSearchQueries: ['node 22 lts release'],
+                references: [
+                  {
+                    documentMetadata: {
+                      title: 'Node.js 22 LTS Release',
+                      uri: 'https://nodejs.org/en/blog/release/v22.11.0',
+                      domain: 'nodejs.org',
+                    },
                   },
-                },
+                  {
+                    documentMetadata: {
+                      title: 'Node.js Release Schedule',
+                      uri: 'https://github.com/nodejs/release',
+                      domain: 'github.com',
+                    },
+                  },
+                ],
+                segments: [
+                  { text: '**Node.js 22.11.0** entered Active LTS on October 29, 2024.', referenceIndices: [0] },
+                  { text: 'Maintenance LTS runs through April 2027.', referenceIndices: [1] },
+                ],
               },
-            ],
+            },
           },
-        },
-      },
+        ],
+        { state: 'SUCCEEDED' }
+      ),
     ]
-
-    const res = parseAssistResponse(JSON.stringify(fixture))
+    const acc = new AssistAccumulator()
+    for (const c of chunks) acc.push(c)
+    const res = acc.result()
     assert.equal(res.model, 'gemini-4-neon')
     assert.equal(res.text, 'Node.js 22 entered Active LTS in October 2024.')
     assert.match(res.thought, /Web search · "node 22 lts release"/)
@@ -257,33 +268,21 @@ describe('AssistAccumulator & textGroundingMetadata', () => {
       res.thought,
       /\[Node\.js Release Schedule\]\(https:\/\/github\.com\/nodejs\/release\) — Maintenance LTS runs through April 2027\./
     )
-    const fcMatches = res.thought.match(/Web search · "node 22 lts release"/g) ?? []
-    assert.equal(fcMatches.length, 2) // 1 from functionCall step + 1 from grounding block
+    assert.equal((res.thought.match(/Web search · "node 22 lts release"/g) ?? []).length, 2)
   })
 
   it('keeps <tool_call> text in answer even if an agent step follows', () => {
     const acc = new AssistAccumulator()
-    acc.push({
-      streamAssistResponse: {
-        answer: {
-          state: 'IN_PROGRESS',
-          replies: [
-            {
-              groundedContent: {
-                content: { text: '<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>' },
-              },
-            },
-            {
-              functionCall: {
-                functionId: 'fc-2',
-                functionName: 'google:browse',
-                args: { urls: ['https://example.com'] },
-              },
-            },
-          ],
+    acc.push(
+      chunk([
+        {
+          groundedContent: {
+            content: { text: '<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>' },
+          },
         },
-      },
-    })
+        fcReply('fc-2', 'google:browse', { urls: ['https://example.com'] }),
+      ])
+    )
     const res = acc.result()
     assert.match(res.text, /<tool_call>/)
     assert.match(res.thought, /Web fetch · \[https:\/\/example\.com\]\(https:\/\/example\.com\)/)
@@ -291,7 +290,7 @@ describe('AssistAccumulator & textGroundingMetadata', () => {
 })
 
 describe('streamAssist toolsSpec', () => {
-  it('sends only webGroundingSpec when webSearch=true and grounding=false', async () => {
+  it('sends webGroundingSpec when webSearch=true', async () => {
     const cap = makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: FAKE_PORTAL })
     let sentBody
     const mockFetch = async (_url, init) => {
@@ -300,17 +299,12 @@ describe('streamAssist toolsSpec', () => {
       return {
         ok: true,
         body: (async function* () {
-          yield enc.encode(JSON.stringify([{ streamAssistResponse: { answer: { state: 'SUCCEEDED', replies: [] } } }]))
+          yield enc.encode(JSON.stringify([chunk([], { state: 'SUCCEEDED' })]))
         })(),
       }
     }
     const chunks = []
-    for await (const c of streamAssist(
-      cap,
-      { session: 's/1', prompt: 'hi', webSearch: true, grounding: false, dataStores: ['ds/1'] },
-      undefined,
-      mockFetch
-    )) {
+    for await (const c of streamAssist(cap, { session: 's/1', prompt: 'hi', webSearch: true }, undefined, mockFetch)) {
       chunks.push(c)
     }
     assert.equal(chunks.length, 1)

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { mergeCdpCookies, parseCookieHeaderForCdp } from '../lib/browser-refresh.js'
 import { LiveBrowserSession } from '../lib/live-browser.js'
 
 const FAKE_KEY = 'AIzaSy' + 'C'.repeat(33)
@@ -25,6 +26,7 @@ function makeFakeRuntime() {
   }
   const fakeChild = Object.assign(new EventEmitter(), {
     exitCode: null,
+    signalCode: null,
     stderr: new EventEmitter(),
     kill: () => {
       fakeChild.exitCode = 0
@@ -56,6 +58,7 @@ function makeFakeRuntime() {
       if (method === 'Network.getAllCookies') return { cookies: VALID_COOKIES }
       return {}
     },
+    sendQuiet: (method, params = {}) => fakeCdp.send(method, params).catch(() => {}),
     on: (method, fn) => {
       let set = listeners.get(method)
       if (!set) listeners.set(method, (set = new Set()))
@@ -67,6 +70,42 @@ function makeFakeRuntime() {
   return { sent, emit, spawnImpl, fetchImpl, fakeCdp }
 }
 
+describe('browser-refresh cookie helpers', () => {
+  it('parseCookieHeaderForCdp maps Google cookies and portal __Host- cookies', () => {
+    const header = 'SID=s1; __Host-XSRF=tok; EMPTY=; badpart'
+    assert.deepEqual(parseCookieHeaderForCdp(header, 'portal.example.com'), [
+      { name: 'SID', value: 's1', secure: true, path: '/', domain: '.google.com' },
+      {
+        name: '__Host-XSRF',
+        value: 'tok',
+        secure: true,
+        path: '/',
+        httpOnly: true,
+        url: 'https://portal.example.com/',
+      },
+    ])
+    assert.deepEqual(parseCookieHeaderForCdp(header), [
+      { name: 'SID', value: 's1', secure: true, path: '/', domain: '.google.com' },
+    ])
+  })
+
+  it('mergeCdpCookies merges Google + portal host cookies and ignores unrelated domains', () => {
+    const merged = mergeCdpCookies(
+      'SID=old; KEEP=1',
+      [
+        { name: 'SID', value: 'new', domain: '.google.com' },
+        { name: 'KEEP', value: '1', domain: '.google.com' },
+        { name: 'PORTAL', value: 'ok', domain: 'portal.example.com' },
+        { name: 'LSID', value: 'acct', domain: 'accounts.google.com' },
+        { name: 'EVIL', value: 'nope', domain: 'evil.example.org' },
+      ],
+      'portal.example.com'
+    )
+    assert.deepEqual(merged.updated, ['SID', 'PORTAL'])
+    assert.equal(merged.cookie, 'SID=new; KEEP=1; PORTAL=ok')
+  })
+})
+
 describe('LiveBrowserSession', () => {
   it('streams screencast frames, forwards input, and auto-captures credentials on portal login', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ge-live-test-'))
@@ -75,6 +114,7 @@ describe('LiveBrowserSession', () => {
     const session = new LiveBrowserSession({
       chromiumPath: process.execPath,
       profileDir: dir,
+      portalUrl: () => PORTAL_URL,
       onAuthCaptured: async (info) => {
         captured = info
       },

@@ -17,6 +17,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: HUSKY=0 npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run check
-      - run: npx prettier --check .
+      - run: npm run format:check

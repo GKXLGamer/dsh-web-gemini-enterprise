@@ -12,7 +12,6 @@
   },
   "files": [
     "lib",
-    "assets",
     "cordis.patch.yml",
     "README.md",
     "INSTALLATION.md",
@@ -29,7 +28,6 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-api-remotes"
       ],
       "platform": "web"
@@ -49,7 +47,7 @@
   "scripts": {
     "check": "node --check lib/*.js && npm test",
     "test": "node --test test/*.test.js",
-    "prepare": "husky || true"
+    "format:check": "prettier --check ."
   },
   "repository": {
     "type": "git",
@@ -69,8 +67,6 @@
   ],
   "license": "MIT",
   "devDependencies": {
-    "husky": "^9.1.7",
-    "lint-staged": "^17.7.0",
     "prettier": "^3.10.2"
   }
 }

@@ -14,8 +14,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -23,7 +21,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: HUSKY=0 npm ci
+        run: npm ci --ignore-scripts
 
       - name: Run syntax check and tests
         run: npm run check
@@ -35,6 +33,10 @@ jobs:
           TAG="v${VERSION}"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${TAG}" ]; then
             echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${VERSION}" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "branch" ] && [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "Manual release dispatch is only allowed from main (got ${GITHUB_REF_NAME})" >&2
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"

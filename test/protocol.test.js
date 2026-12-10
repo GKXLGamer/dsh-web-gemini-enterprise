@@ -1,14 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  deltaPrompt,
-  fullPrompt,
-  parseReply,
-  pruneSchema,
-  reframe,
-  renderMessages,
-  toolsDeltaNote,
-} from '../lib/protocol.js'
+import { deltaPrompt, fullPrompt, parseReply, pruneSchema, renderMessages } from '../lib/protocol.js'
 
 const SAMPLE_TOOLS = [
   {
@@ -22,6 +14,7 @@ const SAMPLE_TOOLS = [
       required: [],
       properties: {
         file_path: { type: 'string', title: 'Path' },
+        title: { type: 'string', title: 'Display Title' },
       },
     },
   },
@@ -36,23 +29,15 @@ const SAMPLE_TOOLS = [
   },
 ]
 
-describe('pruneSchema & toolsDeltaNote', () => {
-  it('strips non-behavioral JSON schema metadata', () => {
-    const pruned = pruneSchema(SAMPLE_TOOLS[0].parameters)
-    assert.deepEqual(pruned, {
+describe('pruneSchema', () => {
+  it('strips non-behavioral JSON schema metadata while preserving property names', () => {
+    assert.deepEqual(pruneSchema(SAMPLE_TOOLS[0].parameters), {
       type: 'object',
-      properties: { file_path: { type: 'string' } },
+      properties: {
+        file_path: { type: 'string' },
+        title: { type: 'string' },
+      },
     })
-  })
-
-  it('emits compact deltas when tools are added, updated, or removed', () => {
-    const prev = { read: 'h1', old_tool: 'h2' }
-    const curr = { read: 'h1', bash: 'h3' }
-    const note = toolsDeltaNote(SAMPLE_TOOLS, prev, curr)
-    assert.match(note, /Added or updated:/)
-    assert.match(note, /"name":"bash"/)
-    assert.doesNotMatch(note, /"name":"read"/)
-    assert.match(note, /Removed: old_tool/)
   })
 })
 
@@ -70,7 +55,7 @@ describe('fullPrompt & deltaPrompt', () => {
     assert.match(out, /<user>\nCheck package\.json\n<\/user>/)
   })
 
-  it('appends one-line reminder on follow-ups unless reframe note is already present', () => {
+  it('appends one-line reminder on follow-ups when tools are present', () => {
     const history = [
       {
         role: 'assistant',
@@ -79,13 +64,12 @@ describe('fullPrompt & deltaPrompt', () => {
     ]
     const delta = [{ role: 'tool', toolCallId: 'c1', content: 'file body', isError: false }]
 
-    const normal = deltaPrompt(delta, history, SAMPLE_TOOLS)
-    assert.match(normal, /<tool_result id="c1" name="read">/)
-    assert.match(normal, /My tool calls still run on my machine/)
+    const withTools = deltaPrompt(delta, history, SAMPLE_TOOLS)
+    assert.match(withTools, /<tool_result id="c1" name="read">/)
+    assert.match(withTools, /My tool calls still run on my machine/)
 
-    const reframed = deltaPrompt(delta, history, SAMPLE_TOOLS, [reframe(SAMPLE_TOOLS)])
-    assert.match(reframed, /Reminder of my first message/)
-    assert.doesNotMatch(reframed, /My tool calls still run on my machine/)
+    const withoutTools = deltaPrompt(delta, history, [])
+    assert.doesNotMatch(withoutTools, /My tool calls still run on my machine/)
   })
 
   it('renders user messages containing only tool-results without extra <user> wrapper', () => {
