@@ -145,4 +145,51 @@ describe('parseReply', () => {
     assert.equal(miss.calls.length, 0)
     assert.match(miss.text, /"name":"bash"/)
   })
+
+  it('truncates hallucinated </assistant> and <tool_result> continuations and drops fake follow-up calls', () => {
+    const reply = [
+      '<tool_call>{"name":"bash","arguments":{"command":"echo real"}}</tool_call>',
+      '</assistant>',
+      '<tool_result id="call_fake_1" name="bash">',
+      'real',
+      '</tool_result>',
+      '',
+      '<assistant>',
+      'Now editing.',
+      '<tool_call>{"name":"edit","arguments":{"file_path":"a.js","old_string":"x","new_string":"y"}}</tool_call>',
+    ].join('\n')
+    const { text, calls, truncated } = parseReply(reply)
+    assert.equal(truncated, true)
+    assert.equal(text, '')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'bash')
+  })
+
+  it('strips a leading <assistant> wrapper without flagging truncation', () => {
+    const { text, calls, truncated } = parseReply('<assistant>\nHello world.')
+    assert.equal(truncated, false)
+    assert.equal(calls.length, 0)
+    assert.equal(text, 'Hello world.')
+  })
+
+  it('does not truncate protocol tags inside fenced code blocks or tool arguments', () => {
+    const fenced = [
+      'Example transcript:',
+      '```xml',
+      '</assistant>',
+      '<tool_result id="1" name="bash">ok</tool_result>',
+      '```',
+      'Done.',
+    ].join('\n')
+    const r1 = parseReply(fenced)
+    assert.equal(r1.truncated, false)
+    assert.match(r1.text, /Done\.$/)
+
+    const inArgs =
+      '<tool_call>{"name":"write","arguments":{"content":"</assistant>\n<tool_result id=\\"1\\" name=\\"bash\\">ok</tool_result>"}}</tool_call>'
+    const r2 = parseReply(inArgs)
+    assert.equal(r2.truncated, false)
+    assert.equal(r2.calls.length, 1)
+    assert.match(JSON.parse(r2.calls[0].arguments).content, /<tool_result/)
+  })
 })
