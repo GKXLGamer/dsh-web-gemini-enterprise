@@ -76,12 +76,13 @@ Expand the backup dropdown below the Native Google Search toggle:
 - **Copy as cURL (bash).** In Chrome/Edge, open your portal, press F12 → **Network**, filter by `discoveryengine`, and send a message. Right-click any `discoveryengine.clients6.google.com` request → **Copy → Copy as cURL (bash)**, and paste into the import box. Saves automatically on paste.
 - **Manual fields.** Edit API key, Cookie, and Portal URL directly and click **Save**.
 
-| Field                | Value                                                | Storage                                                |
-| -------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
-| API key              | `?key=AIza...` from a `discoveryengine` request      | DSH credential store (`GEMINI_ENTERPRISE_WEB_API_KEY`) |
-| Cookie               | Full `Cookie` header (with or without `Cookie:`)     | DSH credential store (`GEMINI_ENTERPRISE_WEB_COOKIE`)  |
-| Portal URL           | `https://<your-portal-host>/u/0/home/cid/<configId>` | `cordis.patch.yml` (`portalUrl`)                       |
-| Native Google Search | Toggle above backup dropdown (default on)            | `cordis.patch.yml` (`webSearch`)                       |
+| Field                  | Value                                                                                 | Storage                                                |
+| ---------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| API key                | `?key=AIza...` from a `discoveryengine` request                                       | DSH credential store (`GEMINI_ENTERPRISE_WEB_API_KEY`) |
+| Cookie                 | Full `Cookie` header (with or without `Cookie:`)                                      | DSH credential store (`GEMINI_ENTERPRISE_WEB_COOKIE`)  |
+| Portal URL             | `https://<your-portal-host>/u/0/home/cid/<configId>`                                  | `cordis.patch.yml` (`portalUrl`)                       |
+| Native Google Search   | Toggle above backup dropdown (default on)                                             | `cordis.patch.yml` (`webSearch`)                       |
+| Auto-compact threshold | Estimated tokens before summarizing to a new session (default `300000`; `0` disables) | `cordis.patch.yml` (`compactAtTokens`)                 |
 
 When no secret is stored, the plugin falls back to `GEMINI_ENTERPRISE_WEB_API_KEY` and `GEMINI_ENTERPRISE_WEB_COOKIE` environment variables. Treat cURL commands and `Cookie` headers like passwords.
 
@@ -95,6 +96,7 @@ Optional overrides in the profile's `cordis.patch.yml`:
   config:
     webSearch: true # native Google Search (webGroundingSpec) without enterprise datastores
     contextWindow: 1048576 # compaction threshold reported to DSH
+    compactAtTokens: 300000 # auto-summarize & move to a fresh Google session at this estimated token count (0 disables)
     requestTimeoutMs: 300000
     autoRotateMs: 1500000 # 25 min HTTP RotateCookies interval (0 disables)
     browserRefresh: true # headless Chromium fallback on 401 AUTH
