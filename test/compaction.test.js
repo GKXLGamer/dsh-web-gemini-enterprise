@@ -314,4 +314,75 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.match(compacted, /<tool_call>/)
     assert.match(compacted, /<tool_result id=/)
   })
+
+  it('compactSession (/gecompact) summarizes immediately and rolls next turn into a fresh Google session', async () => {
+    let sessionSeq = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = body.streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text })
+        if (req.query.parts[0].text === COMPACT_PROMPT) {
+          return sseResponse('Manual summary: user finished step 1.')
+        }
+        return sseResponse(`Turn reply ${assists.length}`)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+
+    // Before any turn, compactSession returns NO_SESSION
+    const none = await adapter.compactSession('chat-manual')
+    assert.equal(none.ok, false)
+    assert.equal(none.code, 'NO_SESSION')
+
+    // Turn 1 creates s-1
+    const m1 = [{ role: 'user', content: 'Start task' }]
+    await collect(adapter.stream({ sessionId: 'chat-manual', messages: m1, tools: [] }))
+    assert.equal(sessionSeq, 1)
+
+    // /gecompact summarizes s-1 immediately
+    const res = await adapter.compactSession('chat-manual')
+    assert.equal(res.ok, true)
+    assert.ok(res.summaryTokens > 0)
+    assert.equal(assists[1].session, 'collections/default_collection/sessions/s-1')
+    assert.equal(assists[1].prompt, COMPACT_PROMPT)
+
+    // Calling /gecompact again before next turn is idempotent
+    const again = await adapter.compactSession('chat-manual')
+    assert.equal(again.ok, true)
+    assert.equal(again.alreadyCompacted, true)
+    assert.equal(assists.length, 2)
+
+    // Turn 2 rolls over to fresh s-2 carrying the manual summary
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Turn reply 1' }] },
+      { role: 'user', content: 'Continue step 2' },
+    ]
+    const t2 = await collect(adapter.stream({ sessionId: 'chat-manual', messages: m2, tools: [] }))
+    assert.equal(sessionSeq, 2)
+    assert.equal(assists[2].session, 'collections/default_collection/sessions/s-2')
+    assert.match(assists[2].prompt, /Manual summary: user finished step 1\./)
+    assert.match(assists[2].prompt, /Continue step 2/)
+    const reasoningEnd = t2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
+    assert.match(reasoningEnd?.block?.text ?? '', /Compacted session/)
+  })
 })
