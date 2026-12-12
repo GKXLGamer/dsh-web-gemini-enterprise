@@ -300,6 +300,7 @@ describe('parseReply', () => {
     const r3 = parseReply(unknown, known)
     assert.equal(r3.calls.length, 0)
     assert.match(r3.text, /TOOL_NAME/)
+    assert.deepEqual(r3.unknownTools, ['TOOL_NAME'])
   })
 
   it('strips known tool-name wrapper prefixes when matching known tools or with empty known set', () => {
