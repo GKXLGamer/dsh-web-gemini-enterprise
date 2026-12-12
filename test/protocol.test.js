@@ -230,4 +230,52 @@ describe('parseReply', () => {
       '{"name":"bash","arguments":{"command":"ls"}}'
     )
   })
+
+  it('recovers unclosed <tool_call> blocks at EOF, back-to-back, or with partial closing tag and flags repaired', () => {
+    const known = new Set(['edit', 'bash'])
+    const eof = '<tool_call>{"name":"edit","arguments":{"file_path":"a.js","new_string":"ok"}}'
+    const r1 = parseReply(eof, known)
+    assert.equal(r1.repaired, true)
+    assert.equal(r1.text, '')
+    assert.equal(r1.calls.length, 1)
+    assert.equal(r1.calls[0].name, 'edit')
+
+    const multi =
+      '<tool_call>{"name":"bash","arguments":{"command":"pwd"}}\n<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>'
+    const r2 = parseReply(multi, known)
+    assert.equal(r2.repaired, true)
+    assert.equal(r2.calls.length, 2)
+    assert.equal(r2.text, '')
+
+    const partial = '<tool_call>{"name":"bash","arguments":{"command":"pwd"}}</tool_ca'
+    const r3 = parseReply(partial, known)
+    assert.equal(r3.repaired, true)
+    assert.equal(r3.calls.length, 1)
+    assert.equal(r3.text, '')
+  })
+
+  it('does not execute truncated mid-JSON tool calls', () => {
+    const cut = '<tool_call>{"name":"bash","arguments":{"command":"rm -rf '
+    const r = parseReply(cut, new Set(['bash']))
+    assert.equal(r.calls.length, 0)
+    assert.equal(r.repaired, false)
+  })
+
+  it('ignores <tool_call> examples inside inline code, fenced code blocks, or naming unknown tools', () => {
+    const known = new Set(['bash'])
+    const prose = 'Emit `<tool_call>{"name":"TOOL_NAME","arguments":{}}` to call a tool, and close with `</tool_call>`.'
+    const r1 = parseReply(prose, known)
+    assert.equal(r1.calls.length, 0)
+    assert.match(r1.text, /TOOL_NAME/)
+
+    const fenced = 'Example:\n```xml\n<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>\n```\nDone.'
+    const r2 = parseReply(fenced, known)
+    assert.equal(r2.calls.length, 0)
+    assert.match(r2.text, /Done\.$/)
+
+    const unknown = '<tool_call>{"name":"TOOL_NAME","arguments":{}}</tool_call>'
+    const r3 = parseReply(unknown, known)
+    assert.equal(r3.calls.length, 0)
+    assert.match(r3.text, /TOOL_NAME/)
+  })
 })
