@@ -385,4 +385,167 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     const reasoningEnd = t2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
     assert.match(reasoningEnd?.block?.text ?? '', /Compacted session/)
   })
+
+  it('preserves Google session on TIMEOUT so next turn sends delta instead of fullPrompt', async () => {
+    let sessionSeq = 0
+    const assists = []
+    let shouldTimeout = false
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = body.streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text })
+        if (shouldTimeout) {
+          shouldTimeout = false
+          const err = new Error('The operation timed out')
+          err.name = 'TimeoutError'
+          throw err
+        }
+        return sseResponse(`Reply ${assists.length}`)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'First turn ' + 'A'.repeat(500) }]
+    await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m1, tools: [] }))
+    assert.equal(sessionSeq, 1)
+
+    shouldTimeout = true
+    const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] }, { role: 'user', content: 'Second turn' }]
+    const failed = await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m2, tools: [] }))
+    assert.equal(failed.at(-1)?.reason?.failure?.code, 'TIMEOUT')
+
+    // Retry after timeout reuses s-1 and sends only the delta, not First turn
+    const ok = await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m2, tools: [] }))
+    assert.equal(sessionSeq, 1)
+    assert.equal(ok.find((c) => c.type === 'text-delta')?.text, 'Reply 3')
+    assert.equal(assists[2].session, 'collections/default_collection/sessions/s-1')
+    assert.doesNotMatch(assists[2].prompt, /First turn/)
+    assert.match(assists[2].prompt, /Second turn/)
+  })
+
+  it('offloads oversized history to conversation-history.txt via uploadFile when over maxQueryChars', async () => {
+    let sessionSeq = 0
+    let uploadedBytes = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: true, status: 200, text: async () => '"projectNumber":"999111"' }
+      }
+      if (url.includes(':uploadFile')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'x-goog-upload-url' ? 'https://discoveryengine.clients6.google.com/upload-target' : null) },
+          text: async () => '',
+        }
+      }
+      if (url === 'https://discoveryengine.clients6.google.com/upload-target') {
+        uploadedBytes = Buffer.byteLength(init.body)
+        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: 'file-hist-1' }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        return sseResponse('Recovered with file offload')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Old turn 1: ' + 'X'.repeat(6000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Old reply 1: ' + 'Y'.repeat(6000) }] },
+      { role: 'user', content: 'Latest question' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-offload', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered with file offload')
+    assert.ok(uploadedBytes > 5_000)
+    assert.deepEqual(assists[0].fileIds, ['file-hist-1'])
+    assert.ok(assists[0].prompt.length <= 10_000)
+    assert.match(assists[0].prompt, /conversation-history\.txt/)
+    assert.match(assists[0].prompt, /Latest question/)
+  })
+
+  it('recovers automatically from HTTP 400 PROMPT_TOO_LARGE in a fresh session', async () => {
+    let sessionSeq = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: false, status: 500, text: async () => 'no portal' }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text })
+        if (assists.length === 1) {
+          return {
+            ok: false,
+            status: 400,
+            headers: { get: () => null },
+            text: async () => '{"error":{"code":400,"details":[{"reason":"PROMPT_TOO_LARGE"}]}}',
+          }
+        }
+        return sseResponse('Recovered after 400')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 120_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Huge history ' + 'Z'.repeat(30_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ack' }] },
+      { role: 'user', content: 'Final prompt' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-400', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered after 400')
+    assert.equal(sessionSeq, 2)
+    assert.equal(assists.length, 2)
+    assert.ok(assists[1].prompt.length < assists[0].prompt.length)
+    assert.match(assists[1].prompt, /Final prompt/)
+  })
 })
