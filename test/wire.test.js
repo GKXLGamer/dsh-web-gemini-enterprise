@@ -13,6 +13,7 @@ import {
   mergeSetCookies,
   parseCookies,
   parsePortalModels,
+  parseRetryAfterMs,
   sapisidHash,
   streamAssist,
 } from '../lib/wire.js'
@@ -287,6 +288,72 @@ describe('AssistAccumulator & textGroundingMetadata', () => {
     assert.match(res.text, /<tool_call>/)
     assert.match(res.thought, /Web fetch · \[https:\/\/example\.com\]\(https:\/\/example\.com\)/)
   })
+
+  it('classifies transient empty non-SUCCEEDED states as EMPTY_RESPONSE with answerState', () => {
+    for (const state of ['FAILED', 'IN_PROGRESS', 'STREAMING', 'PENDING', 'STATE_UNSPECIFIED', 'SKIPPED']) {
+      const acc = new AssistAccumulator()
+      acc.push(chunk([], { state }))
+      assert.throws(
+        () => acc.result(),
+        (err) => err.code === 'EMPTY_RESPONSE' && err.answerState === state,
+        state
+      )
+    }
+  })
+
+  it('classifies policy/safety SKIPPED states as non-retryable UPSTREAM', () => {
+    for (const reason of ['SAFETY_FILTER', 'POLICY_VIOLATION', 'BLOCKED_CONTENT', 'PROHIBITED_USE', 'RECITATION']) {
+      const acc = new AssistAccumulator()
+      acc.push({
+        streamAssistResponse: {
+          answer: { state: 'SKIPPED', assistSkippedReasons: [reason], replies: [] },
+        },
+      })
+      assert.throws(
+        () => acc.result(),
+        (err) => err.code === 'UPSTREAM' && err.answerState === 'SKIPPED',
+        reason
+      )
+    }
+  })
+})
+
+describe('parseRetryAfterMs', () => {
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0)
+
+  it('parses integer and float seconds and clamps to maxMs', () => {
+    assert.equal(parseRetryAfterMs('0', now), 0)
+    assert.equal(parseRetryAfterMs('5', now), 5000)
+    assert.equal(parseRetryAfterMs('1.5', now), 1500)
+    assert.equal(parseRetryAfterMs(' 30 ', now), 30_000)
+    assert.equal(parseRetryAfterMs('120', now, 60_000), 60_000)
+    assert.equal(parseRetryAfterMs('10', now, 3000), 3000)
+  })
+
+  it('parses HTTP-date headers and clamps future dates', () => {
+    assert.equal(parseRetryAfterMs('Sat, 12 Dec 2026 12:00:10 GMT', now), 10_000)
+    assert.equal(parseRetryAfterMs('Sat, 12 Dec 2026 12:00:00 GMT', now), 0)
+    assert.equal(parseRetryAfterMs('Sat, 12 Dec 2026 12:05:00 GMT', now, 60_000), 60_000)
+  })
+
+  it('returns undefined for missing, invalid, negative, past, overly long, or NaN nowMs values', () => {
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      '   ',
+      '-5',
+      '-0.1',
+      'NaN',
+      'not-a-date',
+      'Sat, 12 Dec 2026 11:59:59 GMT',
+      '1'.repeat(129),
+      'Sat, 12 Dec 2026 12:00:10 GMT' + 'x'.repeat(110),
+    ]) {
+      assert.equal(parseRetryAfterMs(bad, now), undefined, String(bad))
+    }
+    assert.equal(parseRetryAfterMs('Sat, 12 Dec 2026 12:00:10 GMT', Number.NaN), undefined)
+  })
 })
 
 describe('streamAssist toolsSpec', () => {
@@ -309,6 +376,76 @@ describe('streamAssist toolsSpec', () => {
     }
     assert.equal(chunks.length, 1)
     assert.deepEqual(sentBody.streamAssistRequest.toolsSpec, { webGroundingSpec: {} })
+  })
+
+  it('attaches retryAfterMs on 429 and 503 responses and omits when missing/invalid', async () => {
+    const cap = makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: FAKE_PORTAL })
+
+    const mock429 = async () => ({
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'Retry-After': '12' }),
+      text: async () => 'rate limited',
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mock429)) {
+          // drain
+        }
+      },
+      (err) => err.code === 'RATE_LIMIT' && err.status === 429 && err.retryAfterMs === 12_000
+    )
+
+    const futureDate = new Date(Date.now() + 15_000).toUTCString()
+    const mock503 = async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'retry-after': futureDate }),
+      text: async () => 'service unavailable',
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mock503)) {
+          // drain
+        }
+      },
+      (err) =>
+        err.code === 'SERVER' &&
+        err.status === 503 &&
+        typeof err.retryAfterMs === 'number' &&
+        err.retryAfterMs > 0 &&
+        err.retryAfterMs <= 16_000
+    )
+
+    const mockNoHeader = async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      text: async () => 'service unavailable',
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mockNoHeader)) {
+          // drain
+        }
+      },
+      (err) => err.code === 'SERVER' && err.status === 503 && !('retryAfterMs' in err)
+    )
+
+    const mockInvalidHeader = async () => ({
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'Retry-After': 'not-a-valid-retry-after' }),
+      text: async () => 'rate limited',
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mockInvalidHeader)) {
+          // drain
+        }
+      },
+      (err) => err.code === 'RATE_LIMIT' && err.status === 429 && !('retryAfterMs' in err)
+    )
   })
 })
 

@@ -5,7 +5,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { mergeCdpCookies, parseCookieHeaderForCdp } from '../lib/browser-refresh.js'
+import {
+  launchChromiumPage,
+  mergeCdpCookies,
+  parseCookieHeaderForCdp,
+  terminateProcess,
+} from '../lib/browser-refresh.js'
 import { LiveBrowserSession } from '../lib/live-browser.js'
 
 const FAKE_KEY = 'AIzaSy' + 'C'.repeat(33)
@@ -151,5 +156,130 @@ describe('LiveBrowserSession', () => {
       await session.stop()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('browser-refresh process-group cleanup', () => {
+  it('launchChromiumPage passes detached: true on non-Windows', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ge-launch-test-'))
+    let capturedOpts = null
+    const { spawnImpl, fetchImpl, fakeCdp } = makeFakeRuntime()
+    try {
+      const { child, cdp } = await launchChromiumPage({
+        chromiumPath: process.execPath,
+        profileDir: dir,
+        spawnImpl: (bin, args, opts) => {
+          capturedOpts = opts
+          return spawnImpl(bin, args, opts)
+        },
+        fetchImpl,
+        connectCdp: async () => fakeCdp,
+      })
+      assert.equal(capturedOpts?.detached, process.platform !== 'win32')
+      if (process.platform !== 'win32') assert.equal(capturedOpts?.detached, true)
+      cdp.close()
+      await terminateProcess(child, 50)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('terminateProcess sends SIGTERM to -child.pid and resolves on exit', async (t) => {
+    if (process.platform === 'win32') return t.skip('POSIX process-group test')
+    const calls = []
+    const fakePid = process.pid + 10_000
+    const child = Object.assign(new EventEmitter(), {
+      pid: fakePid,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => calls.push(['child.kill', sig]),
+    })
+    const killImpl = (pid, sig) => {
+      calls.push(['process.kill', pid, sig])
+      child.exitCode = 0
+      queueMicrotask(() => child.emit('exit', 0))
+    }
+    await terminateProcess(child, 50, killImpl)
+    assert.deepEqual(calls, [['process.kill', -fakePid, 'SIGTERM']])
+  })
+
+  it('terminateProcess escalates to SIGKILL on -child.pid after graceMs if child does not exit', async (t) => {
+    if (process.platform === 'win32') return t.skip('POSIX process-group test')
+    const calls = []
+    const fakePid = process.pid + 10_001
+    const child = Object.assign(new EventEmitter(), {
+      pid: fakePid,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => calls.push(['child.kill', sig]),
+    })
+    const killImpl = (pid, sig) => {
+      calls.push(['process.kill', pid, sig])
+    }
+    await terminateProcess(child, 30, killImpl)
+    assert.deepEqual(calls, [
+      ['process.kill', -fakePid, 'SIGTERM'],
+      ['process.kill', -fakePid, 'SIGKILL'],
+    ])
+    assert.equal(child.listenerCount('exit'), 0)
+  })
+
+  it('terminateProcess falls back to child.kill() when group kill throws', async (t) => {
+    if (process.platform === 'win32') return t.skip('POSIX process-group test')
+    const calls = []
+    const fakePid = process.pid + 10_002
+    const child = Object.assign(new EventEmitter(), {
+      pid: fakePid,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => {
+        calls.push(['child.kill', sig])
+        if (sig === 'SIGKILL') {
+          child.signalCode = 'SIGKILL'
+          child.emit('exit', null, 'SIGKILL')
+        }
+      },
+    })
+    const killImpl = (pid, sig) => {
+      calls.push(['process.kill', pid, sig])
+      const err = new Error('ESRCH')
+      err.code = 'ESRCH'
+      throw err
+    }
+    await terminateProcess(child, 30, killImpl)
+    assert.deepEqual(calls, [
+      ['process.kill', -fakePid, 'SIGTERM'],
+      ['child.kill', 'SIGTERM'],
+      ['process.kill', -fakePid, 'SIGKILL'],
+      ['child.kill', 'SIGKILL'],
+    ])
+  })
+
+  it('terminateProcess returns immediately for already-exited children', async () => {
+    const calls = []
+    const child = Object.assign(new EventEmitter(), {
+      pid: process.pid + 10_003,
+      exitCode: 0,
+      signalCode: null,
+      kill: (sig) => calls.push(['child.kill', sig]),
+    })
+    await terminateProcess(child, 30, (pid, sig) => calls.push(['process.kill', pid, sig]))
+    assert.deepEqual(calls, [])
+  })
+
+  it('terminateProcess does not call killImpl(-1, ...) when child.pid === 1 and falls back to child.kill()', async () => {
+    const calls = []
+    const child = Object.assign(new EventEmitter(), {
+      pid: 1,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => {
+        calls.push(['child.kill', sig])
+        child.exitCode = 0
+        queueMicrotask(() => child.emit('exit', 0))
+      },
+    })
+    await terminateProcess(child, 50, (pid, sig) => calls.push(['process.kill', pid, sig]))
+    assert.deepEqual(calls, [['child.kill', 'SIGTERM']])
   })
 })
