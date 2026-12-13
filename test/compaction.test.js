@@ -426,7 +426,11 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.equal(sessionSeq, 1)
 
     shouldTimeout = true
-    const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] }, { role: 'user', content: 'Second turn' }]
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] },
+      { role: 'user', content: 'Second turn' },
+    ]
     const failed = await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m2, tools: [] }))
     assert.equal(failed.at(-1)?.reason?.failure?.code, 'TIMEOUT')
 
@@ -455,7 +459,12 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
         return {
           ok: true,
           status: 200,
-          headers: { get: (k) => (k.toLowerCase() === 'x-goog-upload-url' ? 'https://discoveryengine.clients6.google.com/upload-target' : null) },
+          headers: {
+            get: (k) =>
+              k.toLowerCase() === 'x-goog-upload-url'
+                ? 'https://discoveryengine.clients6.google.com/upload-target'
+                : null,
+          },
           text: async () => '',
         }
       }
