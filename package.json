@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-gemini-enterprise",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Gemini Enterprise as a native DeepSeek Harness LLM provider, with prompt-based tool calling.",
   "type": "module",
   "main": "lib/index.js",
