@@ -387,6 +387,32 @@ describe('streamAssist toolsSpec', () => {
       headers: new Headers({ 'Retry-After': '12' }),
       text: async () => 'rate limited',
     })
+    const mock429RetryInfo = async () => ({
+      ok: false,
+      status: 429,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify([
+          {
+            error: {
+              code: 429,
+              message: 'Resource has been exhausted',
+              details: [
+                { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'LLM_OVERLOADED' },
+                { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '3.5s' },
+              ],
+            },
+          },
+        ]),
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mock429RetryInfo)) {
+          // noop
+        }
+      },
+      (err) => err.code === 'RATE_LIMIT' && err.retryAfterMs === 3500 && /LLM_OVERLOADED/.test(err.message)
+    )
     await assert.rejects(
       async () => {
         for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mock429)) {

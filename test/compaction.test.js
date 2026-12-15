@@ -557,4 +557,177 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.ok(assists[1].prompt.length < assists[0].prompt.length)
     assert.match(assists[1].prompt, /Final prompt/)
   })
+
+  it('preserves compacted summary without re-offloading raw history when over maxQueryChars', async () => {
+    let sessionSeq = 0
+    let uploads = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes(':uploadFile') || url.includes('upload.google.com')) {
+        uploads++
+        throw new Error('must not upload conversation-history.txt after compaction')
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        if (req.query.parts[0].text.includes('handoff brief')) return sseResponse('SUMMARY_MARKER: key state')
+        return sseResponse(assists.length === 1 ? 'First reply' : 'Compacted reply')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 50,
+        maxQueryChars: 6_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'Initial ' + 'A'.repeat(1_000) }]
+    await collect(adapter.stream({ sessionId: 'chat-compact-cap', messages: m1, tools: [] }))
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] },
+      { role: 'user', content: 'Follow-up ' + 'B'.repeat(7_000) },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-compact-cap', messages: m2, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Compacted reply')
+    assert.equal(uploads, 0)
+    assert.equal(sessionSeq, 2)
+    const finalAssist = assists.at(-1)
+    assert.deepEqual(finalAssist.fileIds, [])
+    assert.match(finalAssist.prompt, /SUMMARY_MARKER: key state/)
+    assert.ok(finalAssist.prompt.length <= 6_000)
+  })
+
+  it('does not offload turn-1 multi-user-message batches to conversation-history.txt', async () => {
+    let uploads = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ session: { name: 'collections/default_collection/sessions/s-1' } }),
+        }
+      }
+      if (url.includes(':uploadFile') || url.includes('upload.google.com')) {
+        uploads++
+        throw new Error('must not upload on turn 1')
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        return sseResponse('Turn 1 ok')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Actual user prompt ' + 'U'.repeat(5_000) },
+      { role: 'user', content: '<system-reminder>skills ' + 'S'.repeat(4_000) + '</system-reminder>' },
+      { role: 'user', content: 'MNEMON RUNTIME MEMORY SNAPSHOT ' + 'M'.repeat(4_000) },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-turn1', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Turn 1 ok')
+    assert.equal(uploads, 0)
+    assert.deepEqual(assists[0].fileIds, [])
+    assert.match(assists[0].prompt, /Actual user prompt/)
+  })
+
+  it('recovers from HTTP 400 FILE_SIZE_TOO_LARGE via inline trim without re-uploading history file', async () => {
+    let sessionSeq = 0
+    let uploadCount = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: true, status: 200, text: async () => '"projectNumber":"999"' }
+      }
+      if (url.includes(':uploadFile')) {
+        uploadCount++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload/fin' }),
+          text: async () => '',
+        }
+      }
+      if (url.includes('/upload/fin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: `file-${uploadCount}` }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        if (assists.length === 1) {
+          return {
+            ok: false,
+            status: 400,
+            headers: new Headers(),
+            text: async () =>
+              JSON.stringify([
+                {
+                  error: {
+                    code: 400,
+                    message: 'Adding the file(s) conversation-history.txt would exceed the overall token limit.',
+                    details: [{ reason: 'FILE_SIZE_TOO_LARGE' }],
+                  },
+                },
+              ]),
+          }
+        }
+        return sseResponse('Recovered from FILE_SIZE_TOO_LARGE')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Old history ' + 'X'.repeat(20_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ack' }] },
+      { role: 'user', content: 'Latest question' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-file-400', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered from FILE_SIZE_TOO_LARGE')
+    assert.equal(uploadCount, 1)
+    assert.equal(assists.length, 2)
+    assert.deepEqual(assists[0].fileIds, ['file-1'])
+    assert.deepEqual(assists[1].fileIds, [])
+    assert.match(assists[1].prompt, /Latest question/)
+  })
 })
