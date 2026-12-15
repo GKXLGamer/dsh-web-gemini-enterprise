@@ -148,9 +148,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       .filter((c) => c.type === 'reasoning-delta')
       .map((c) => c.text)
       .join('')
-    assert.match(reasoning, /Auto-compacted session/)
+    assert.match(reasoning, /Compacted session/)
     const reasoningEnd = t2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
-    assert.match(reasoningEnd?.block?.text ?? '', /Auto-compacted session/)
+    assert.match(reasoningEnd?.block?.text ?? '', /Compacted session/)
     assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'Reply #3')
 
     // Turn 3 reuses s-2 without re-compacting (anti-loop compactFloor protects even with low threshold)
@@ -204,8 +204,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       { role: 'user', content: 'Still here?' },
     ]
     const out = await collect(adapter.stream({ sessionId: 'chat-2', messages: m2, tools: [] }))
-    assert.equal(sessionSeq, 2)
-    assert.equal(assistSessions.at(-1), 'collections/default_collection/sessions/s-2')
+    // Post-run compaction failed with 400, so session stays alive on s-1 without crashing
+    assert.equal(sessionSeq, 1)
+    assert.equal(assistSessions.at(-1), 'collections/default_collection/sessions/s-1')
     assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered')
   })
 
@@ -304,15 +305,28 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       { role: 'assistant', content: [{ type: 'tool-call', id: tc.id, name: 'read', arguments: tc.argumentsDelta }] },
       { role: 'tool', toolCallId: tc.id, content: 'file-contents', isError: false },
     ]
+    // Mid-run tool-result turn MUST NOT auto-compact; it finishes on s-1, then compacts right after 'All done'
     const t2 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m2, tools }))
+    assert.equal(sessionSeq, 1)
+    assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'All done')
+    assert.equal(assistPrompts.at(-1), COMPACT_PROMPT)
+
+    // Next user turn rolls into fresh s-2 (with AUTH retry on createSession) and includes DSH preamble/protocol/tools
+    const m3 = [
+      ...m2,
+      { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+      { role: 'user', content: 'Now edit a.js' },
+    ]
+    const t3 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m3, tools }))
     assert.equal(createAuthFailedOnce, true)
     assert.equal(sessionSeq, 2)
-    assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'All done')
-    // Compacted prompt includes the preceding assistant tool-call AND tool-result
+    assert.equal(t3.find((c) => c.type === 'text-delta')?.text, 'All done')
     const compacted = assistPrompts.at(-1)
     assert.match(compacted, /Summary: reading config\./)
-    assert.match(compacted, /<tool_call>/)
-    assert.match(compacted, /<tool_result id=/)
+    assert.match(compacted, /DeepSeek Harness/)
+    assert.match(compacted, /## How to use my tools/)
+    assert.match(compacted, /## Available tools/)
+    assert.match(compacted, /Now edit a\.js/)
   })
 
   it('compactSession (/gecompact) summarizes immediately and rolls next turn into a fresh Google session', async () => {
