@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import {
   AssistAccumulator,
   codeForStatus,
+  createSession,
   credentialSummary,
   explainError,
+  fetchPortal,
   formatCookies,
   isGoogleHost,
   isSafeExternalHttpsUrl,
@@ -16,6 +18,7 @@ import {
   parseRetryAfterMs,
   sapisidHash,
   streamAssist,
+  uploadFile,
 } from '../lib/wire.js'
 
 const FAKE_KEY = 'AIzaSy' + 'A'.repeat(33)
@@ -73,6 +76,9 @@ describe('makeAuth & host/cookie helpers', () => {
 
   it('isSafeExternalHttpsUrl allows public HTTPS and blocks HTTP and local/private hosts', () => {
     assert.equal(isSafeExternalHttpsUrl('https://portal.example.com/u/0/home'), true)
+    for (const ok of ['https://[fe8::1]/', 'https://[fc::1]/', 'https://[ff::1]/']) {
+      assert.equal(isSafeExternalHttpsUrl(ok), true, ok)
+    }
     for (const bad of [
       'http://portal.example.com/u/0/home',
       'https://localhost/foo',
@@ -85,6 +91,8 @@ describe('makeAuth & host/cookie helpers', () => {
       'https://[::1]/',
       'https://[fe80::1]/',
       'https://[fc00::1]/',
+      'https://[fd12::1]/',
+      'https://[ff02::1]/',
       'https://[::ffff:127.0.0.1]/',
     ]) {
       assert.equal(isSafeExternalHttpsUrl(bad), false, bad)
@@ -100,7 +108,7 @@ describe('makeAuth & host/cookie helpers', () => {
   })
 
   it('parseCookies and formatCookies round-trip cookie headers', () => {
-    const map = parseCookies('SID=s=1; HSID=h2; badentry; SAPISID=sap3')
+    const map = parseCookies(' SID = s=1 ; HSID=h2 ;   =empty; badentry; SAPISID=sap3 ')
     assert.deepEqual(
       [...map.entries()],
       [
@@ -119,11 +127,30 @@ describe('makeAuth & host/cookie helpers', () => {
     )
   })
 
-  it('throws INVALID_CREDENTIAL when portalUrl lacks /cid/', () => {
+  it('throws INVALID_CREDENTIAL when portalUrl lacks /cid/ in pathname and rejects Cookie:-only cookie', () => {
     assert.throws(
       () => makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: `${FAKE_ORIGIN}/u/0/home` }),
       (err) => err.code === 'INVALID_CREDENTIAL'
     )
+    assert.throws(
+      () =>
+        makeAuth({
+          apiKey: FAKE_KEY,
+          cookie: FULL_COOKIE,
+          portalUrl: `${FAKE_ORIGIN}/home?x=/cid/11111111-2222-3333-4444-555555555555`,
+        }),
+      (err) => err.code === 'INVALID_CREDENTIAL'
+    )
+    assert.throws(
+      () => makeAuth({ apiKey: FAKE_KEY, cookie: 'Cookie:   ', portalUrl: FAKE_PORTAL }),
+      (err) => err.code === 'MISSING_CREDENTIAL' && /cookie/.test(err.message)
+    )
+    const cap = makeAuth({
+      apiKey: FAKE_KEY,
+      cookie: FULL_COOKIE,
+      portalUrl: `${FAKE_ORIGIN}/home/cid/11111111-2222-3333-4444-555555555555?next=/u/9/home`,
+    })
+    assert.equal(cap.headers['x-goog-authuser'], '0')
   })
 })
 
@@ -180,6 +207,21 @@ describe('codeForStatus & explainError', () => {
     assert.equal(xssi.auth, true)
     assert.equal(xssi.said, 'blocked')
     assert.match(xssi.fix, /API_KEY_SERVICE_BLOCKED/)
+
+    const quota403 = explainError(
+      403,
+      '{"error":{"message":"Quota exceeded","details":[{"reason":"QUOTA_EXCEEDED"}]}}',
+      cap
+    )
+    assert.equal(quota403.auth, false)
+    assert.equal(quota403.fix, undefined)
+
+    const rate403 = explainError(
+      403,
+      '{"error":{"message":"Rate limit","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}',
+      cap
+    )
+    assert.equal(rate403.auth, false)
   })
 })
 
@@ -202,6 +244,31 @@ describe('parsePortalModels & jsonArrayItems', () => {
     const out = []
     for await (const item of jsonArrayItems(chunks())) out.push(JSON.parse(item))
     assert.deepEqual(out, [{ a: 1, b: 'text with } brace' }, { c: 2 }])
+  })
+
+  it('stops scanning after top-level array closes and throws UPSTREAM on truncated stream', async () => {
+    const enc = new TextEncoder()
+    async function* withTrailing() {
+      yield enc.encode('[{"a":1}] {"ignored":2') // trailing unclosed object after top-level ]
+    }
+    const out = []
+    for await (const item of jsonArrayItems(withTrailing())) out.push(JSON.parse(item))
+    assert.deepEqual(out, [{ a: 1 }])
+
+    for (const truncated of ['[{"a":1}', '[{"a":1', '[{"a":"unterminated']) {
+      async function* bad() {
+        yield enc.encode(truncated)
+      }
+      await assert.rejects(
+        async () => {
+          for await (const _ of jsonArrayItems(bad())) {
+            // drain
+          }
+        },
+        (err) => err.code === 'UPSTREAM' && /truncated mid-JSON/.test(err.message),
+        truncated
+      )
+    }
   })
 })
 
@@ -315,6 +382,54 @@ describe('AssistAccumulator & textGroundingMetadata', () => {
         reason
       )
     }
+  })
+
+  it('promotes trace text without duplicating in thought and strips before empty check', () => {
+    const acc = new AssistAccumulator()
+    acc.push(
+      chunk([
+        { groundedContent: { content: { text: 'Answer before step.' } } },
+        fcReply('fc-3', 'custom_tool', { a: undefined, b: 'ok' }),
+      ])
+    )
+    const res = acc.result()
+    assert.equal(res.text, 'Answer before step.')
+    assert.doesNotMatch(res.thought, /Answer before step/)
+    assert.match(res.thought, /custom_tool\(a=undefined, b="ok"\)/)
+
+    const secOnly = new AssistAccumulator()
+    secOnly.push(chunk([{ groundedContent: { content: { text: '' } } }], { state: 'IN_PROGRESS' }))
+    assert.throws(
+      () => secOnly.result(),
+      (err) => err.code === 'EMPTY_RESPONSE' && err.answerState === 'IN_PROGRESS'
+    )
+  })
+
+  it('classifies chunk.error via explainError with status and retryAfterMs', () => {
+    const acc1 = new AssistAccumulator()
+    assert.throws(
+      () => acc1.push({ error: { code: 400, message: 'PROMPT_TOO_LARGE' } }),
+      (err) => err.code === 'CONTEXT_WINDOW_EXCEEDED' && err.status === 400
+    )
+
+    const acc2 = new AssistAccumulator()
+    assert.throws(
+      () =>
+        acc2.push({
+          error: {
+            code: 403,
+            message: 'Quota exceeded',
+            details: [{ reason: 'QUOTA_EXCEEDED' }, { retryDelay: '4s' }],
+          },
+        }),
+      (err) => err.code === 'RATE_LIMIT' && err.status === 403 && err.retryAfterMs === 4000
+    )
+
+    const acc3 = new AssistAccumulator()
+    assert.throws(
+      () => acc3.push({ error: { code: 401, message: 'UNAUTHENTICATED' } }),
+      (err) => err.code === 'AUTH' && err.status === 401
+    )
   })
 })
 
@@ -472,17 +587,110 @@ describe('streamAssist toolsSpec', () => {
       },
       (err) => err.code === 'RATE_LIMIT' && err.status === 429 && !('retryAfterMs' in err)
     )
+
+    const mock403Quota = async () => ({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({ error: { code: 403, message: 'Quota', details: [{ reason: 'QUOTA_EXCEEDED' }] } }),
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, mock403Quota)) {
+          // drain
+        }
+      },
+      (err) => err.code === 'RATE_LIMIT' && err.status === 403
+    )
+  })
+
+  it('wraps invalid JSON in UPSTREAM for createSession, uploadFile, and streamAssist', async () => {
+    const cap = makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: FAKE_PORTAL })
+
+    const badSessionFetch = async () => ({ ok: true, text: async () => '<html>bad</html>' })
+    await assert.rejects(
+      () => createSession(cap, undefined, badSessionFetch),
+      (err) => err.code === 'UPSTREAM' && /widgetCreateSession returned invalid JSON/.test(err.message)
+    )
+
+    let call = 0
+    const badUploadFetch = async () => {
+      call++
+      if (call === 1) {
+        return {
+          ok: true,
+          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload/1' }),
+          text: async () => '',
+        }
+      }
+      return { ok: true, text: async () => 'not-json' }
+    }
+    await assert.rejects(
+      () =>
+        uploadFile(
+          cap,
+          '123',
+          'sessions/1',
+          { bytes: Buffer.from('x'), name: 'a.txt', mimeType: 'text/plain' },
+          undefined,
+          badUploadFetch
+        ),
+      (err) => err.code === 'UPSTREAM' && /upload finalize returned invalid JSON/.test(err.message)
+    )
+
+    const badStreamFetch = async () => ({
+      ok: true,
+      body: (async function* () {
+        yield new TextEncoder().encode('[{bad}]')
+      })(),
+    })
+    await assert.rejects(
+      async () => {
+        for await (const _ of streamAssist(cap, { session: 's/1', prompt: 'hi' }, undefined, badStreamFetch)) {
+          // drain
+        }
+      },
+      (err) => err.code === 'UPSTREAM' && /widgetStreamAssist returned invalid JSON/.test(err.message)
+    )
+  })
+
+  it('fetchPortal cancels response body before throwing on 3xx redirects', async () => {
+    const cap = makeAuth({ apiKey: FAKE_KEY, cookie: FULL_COOKIE, portalUrl: FAKE_PORTAL })
+    let cancelled = 0
+    const mockRedirect = (loc) => async () => ({
+      status: 302,
+      headers: new Headers({ location: loc }),
+      body: {
+        cancel: async () => {
+          cancelled++
+        },
+      },
+    })
+    await assert.rejects(
+      () => fetchPortal(cap, undefined, mockRedirect('https://accounts.google.com/ServiceLogin')),
+      (err) => err.code === 'AUTH' && err.status === 401
+    )
+    await assert.rejects(
+      () => fetchPortal(cap, undefined, mockRedirect('https://other.example.com/')),
+      (err) => err.code === 'UPSTREAM' && err.status === 302
+    )
+    assert.equal(cancelled, 2)
   })
 })
 
 describe('mergeSetCookies', () => {
-  it('updates changed cookies and ignores max-age=0 deletions', () => {
+  it('updates changed cookies, skips expired/__Host- cookies, and deduplicates updated', () => {
     const merged = mergeSetCookies('SID=old; __Secure-1PSIDTS=ts1', [
       '__Secure-1PSIDTS=ts2; Path=/; Secure; HttpOnly',
+      '__Secure-1PSIDTS=ts3; Path=/; Secure; HttpOnly',
       'SID=gone; Max-Age=0; Path=/',
+      'HSID=gone2; Max-Age=-10; Path=/',
+      'SSID=gone3; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/',
+      '__Host-GAPS=skipme; Path=/; Secure',
       'SIDCC=cc1; Path=/',
     ])
     assert.deepEqual(merged.updated, ['__Secure-1PSIDTS', 'SIDCC'])
-    assert.equal(merged.cookie, 'SID=old; __Secure-1PSIDTS=ts2; SIDCC=cc1')
+    assert.equal(merged.cookie, 'SID=old; __Secure-1PSIDTS=ts3; SIDCC=cc1')
   })
 })

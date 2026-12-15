@@ -730,4 +730,234 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.deepEqual(assists[1].fileIds, [])
     assert.match(assists[1].prompt, /Latest question/)
   })
+
+  it('retries AUTH via reloaded loadAuth before rotateAuth and resets state so offload fileIds and prefix are preserved', async () => {
+    const FRESH_CAP = makeAuth({
+      apiKey: 'AIzaSy' + 'E'.repeat(33),
+      cookie: 'SID=s2; HSID=h2; SSID=ss2; SAPISID=sap2; __Secure-1PSID=p2',
+      portalUrl: 'https://portal.example.com/u/0/home/cid/11111111-2222-3333-4444-555555555555',
+    })
+    let loadCount = 0
+    let rotateCalls = 0
+    let uploadFailedOnce = false
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('RotateCookies')) {
+        rotateCalls++
+        return { ok: false, status: 401, text: async () => 'unauth' }
+      }
+      if (url.includes('widgetCreateSession')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name: 'sessions/s-auth' } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: true, status: 200, text: async () => '"projectNumber":"999111"' }
+      }
+      if (url.includes(':uploadFile')) {
+        if (!uploadFailedOnce) {
+          uploadFailedOnce = true
+          return { ok: false, status: 401, text: async () => '{"error":{"message":"UNAUTHENTICATED"}}' }
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload-auth' }),
+          text: async () => '',
+        }
+      }
+      if (url === 'https://discoveryengine.clients6.google.com/upload-auth') {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: 'file-hist-auth' }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        return sseResponse('OK after reloaded auth')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      {
+        loadAuth: async () => (++loadCount === 1 ? FAKE_CAP : FRESH_CAP),
+        fetchImpl,
+        logger: { info() {}, warn() {} },
+      }
+    )
+    const msgs = [
+      { role: 'user', content: 'Old ' + 'X'.repeat(6_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Old reply ' + 'Y'.repeat(6_000) }] },
+      { role: 'user', content: 'Latest' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-auth-offload', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'OK after reloaded auth')
+    assert.equal(rotateCalls, 0)
+    assert.deepEqual(assists[0].fileIds, ['file-hist-auth'])
+    const reasoning = out.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')?.block?.text ?? ''
+    assert.equal((reasoning.match(/Offloaded earlier history/g) ?? []).length, 1)
+  })
+
+  it('uses maxQueryChars (not halved delta) when recovering CONTEXT_WINDOW_EXCEEDED on a reused session', async () => {
+    let sessionSeq = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) return { ok: false, status: 500, text: async () => 'no portal' }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text })
+        if (assists.length === 2) {
+          return {
+            ok: false,
+            status: 400,
+            headers: new Headers(),
+            text: async () => '{"error":{"code":400,"details":[{"reason":"PROMPT_TOO_LARGE"}]}}',
+          }
+        }
+        return sseResponse(`Reply ${assists.length}`)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 40_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'Context ' + 'A'.repeat(25_000) }]
+    await collect(adapter.stream({ sessionId: 'chat-reused-400', messages: m1, tools: [] }))
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] },
+      { role: 'user', content: 'Tiny delta' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-reused-400', messages: m2, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Reply 3')
+    assert.equal(sessionSeq, 2)
+    // Full prompt (~25k chars) fits under maxQueryChars (40k) without being shrunk to 16k
+    assert.ok(assists[2].prompt.length > 20_000)
+    assert.match(assists[2].prompt, /Tiny delta/)
+  })
+
+  it('carries forward compactFloor across turns and sets floor when consuming pendingSummary', async () => {
+    let sessionSeq = 0
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const text = JSON.parse(init.body).streamAssistRequest.query.parts[0].text
+        if (text === COMPACT_PROMPT) return sseResponse('Summary: ' + 'S'.repeat(200))
+        return sseResponse('OK')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 200,
+        compactThreshold: 0.25, // 50 tokens
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'A'.repeat(240) }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m1, tools: [] }))
+    const compactRes = await adapter.compactSession('chat-floor')
+    assert.equal(compactRes.ok, true)
+
+    // Turn 2 consumes pendingSummary into s-2 and sets compactFloor
+    const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T2' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m2, tools: [] }))
+    assert.equal(sessionSeq, 2)
+
+    // Turn 3 and Turn 4 both stay on s-2 because compactFloor is carried forward
+    const m3 = [...m2, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T3' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m3, tools: [] }))
+    assert.equal(sessionSeq, 2)
+    const m4 = [...m3, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T4' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m4, tools: [] }))
+    assert.equal(sessionSeq, 2)
+  })
+
+  it('returns BUSY from compactSession while stream() is active and skips #remember on purpose calls', async () => {
+    let releaseAssist
+    const assistStarted = new Promise((r) => {
+      releaseAssist = r
+    })
+    let finishAssist
+    const assistGate = new Promise((r) => {
+      finishAssist = r
+    })
+    let sessionSeq = 0
+    const fetchImpl = async (url) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        releaseAssist()
+        await assistGate
+        return sseResponse('Done')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+
+    // Start stream() in flight
+    const p = collect(
+      adapter.stream({ sessionId: 'chat-busy', messages: [{ role: 'user', content: 'Hi' }], tools: [] })
+    )
+    await assistStarted
+    const busy = await adapter.compactSession('chat-busy')
+    assert.equal(busy.ok, false)
+    assert.equal(busy.code, 'BUSY')
+    finishAssist()
+    await p
+
+    // Purpose call does not store a session entry
+    await collect(
+      adapter.stream({
+        sessionId: 'chat-purpose-only',
+        purpose: 'title',
+        messages: [{ role: 'user', content: 'Title me' }],
+        tools: [],
+      })
+    )
+    const noSess = await adapter.compactSession('chat-purpose-only')
+    assert.equal(noSess.ok, false)
+    assert.equal(noSess.code, 'NO_SESSION')
+  })
 })

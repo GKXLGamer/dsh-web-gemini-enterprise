@@ -2,6 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildToolSchemaMap,
+  capPromptText,
   coerceArgsBySchema,
   deltaPrompt,
   formatTools,
@@ -11,8 +12,10 @@ import {
   pruneSchema,
   renderMessages,
   repairStructure,
+  splitHistoryForBudget,
   stripUnsafeKeys,
 } from '../lib/protocol.js'
+import * as protocol from '../lib/protocol.js'
 
 const SAMPLE_TOOLS = [
   {
@@ -529,5 +532,111 @@ describe('parseReply', () => {
     assert.doesNotThrow(() => stripUnsafeKeys(deepVal))
     const pruned = pruneSchema(deepSchema)
     assert.equal(pruned.title, undefined)
+  })
+
+  it('normalizeJson keeps smart closing quote inside ASCII strings and strips trailing commas before comments', () => {
+    assert.deepEqual(JSON.parse(normalizeJson('{"text": "hello ”world"}')), { text: 'hello ”world' })
+    assert.deepEqual(JSON.parse(normalizeJson('{"a": 1, // comment\n "b": [2, /* block */ ], /* end */ }')), {
+      a: 1,
+      b: [2],
+    })
+  })
+
+  it('findOpenOutsideCode treats single-line triple-backtick spans as inline code, not fences', () => {
+    const reply = '```inline```\n<tool_call>{"name":"bash","arguments":{"command":"pwd"}}</tool_call>'
+    const { calls } = parseReply(reply, new Set(['bash']))
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'bash')
+  })
+
+  it('findTurnBoundary handles tilde fences, fence lengths, and single-line backtick spans', () => {
+    const tilde = ['~~~xml', '</assistant>', '<tool_result id="1" name="bash">ok</tool_result>', '~~~', 'Done.'].join(
+      '\n'
+    )
+    const r1 = parseReply(tilde)
+    assert.equal(r1.truncated, false)
+    assert.match(r1.text, /Done\.$/)
+
+    const fourTicks = ['````md', '```', '</assistant>', '````', 'After.'].join('\n')
+    const r2 = parseReply(fourTicks)
+    assert.equal(r2.truncated, false)
+    assert.match(r2.text, /After\.$/)
+
+    const inlineSpan = '```not-a-fence```\n</assistant>\nHallucinated'
+    const r3 = parseReply(inlineSpan)
+    assert.equal(r3.truncated, true)
+    assert.equal(r3.text, '```not-a-fence```')
+  })
+
+  it('repairStructure strips dangling odd backslash before closing truncated string', () => {
+    assert.deepEqual(JSON.parse(repairStructure('{"a":"hello\\')), { a: 'hello' })
+    assert.deepEqual(JSON.parse(repairStructure('{"a":"hello\\\\')), { a: 'hello\\' })
+  })
+
+  it('handles case-insensitive fence language tags in callSpans and bare JSON fallback', () => {
+    const wrapped = '<tool_call>```JSON\n{"name":"bash","arguments":{"command":"ls"}}\n```</tool_call>'
+    const r1 = parseReply(wrapped, new Set(['bash']))
+    assert.equal(r1.calls.length, 1)
+    assert.equal(r1.calls[0].name, 'bash')
+
+    const bare = '```JSON\n{"name":"bash","arguments":{"command":"ls"}}\n```'
+    const r2 = parseReply(bare, new Set(['bash']))
+    assert.equal(r2.calls.length, 1)
+    assert.equal(r2.text, '')
+  })
+
+  it('preserves flattened id/type arguments when declared in tool schema', () => {
+    const tools = [
+      {
+        name: 'update_item',
+        description: 'Update item',
+        parameters: {
+          type: 'object',
+          properties: { id: { type: 'string' }, type: { type: 'string' }, label: { type: 'string' } },
+        },
+      },
+    ]
+    const reply = '<tool_call>{"name":"update_item","id":"item-1","type":"note","label":"hi"}</tool_call>'
+    const { calls } = parseReply(reply, new Set(['update_item']), tools)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(JSON.parse(calls[0].arguments), { id: 'item-1', type: 'note', label: 'hi' })
+  })
+
+  it('preserves empty fences and double backticks in plain text replies without tool calls', () => {
+    const plain = 'Use ``` ``` or `` in markdown.'
+    const { text, calls } = parseReply(plain)
+    assert.equal(calls.length, 0)
+    assert.equal(text, plain)
+  })
+
+  it('does not export toolsJson or toolSpec', () => {
+    assert.equal('toolsJson' in protocol, false)
+    assert.equal('toolSpec' in protocol, false)
+  })
+})
+
+describe('splitHistoryForBudget & capPromptText', () => {
+  it('keeps assistant tool-call paired with tool-result at budget boundary', () => {
+    const big = 'x'.repeat(2500)
+    const msgs = [
+      { role: 'user', content: big },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: 'ok', isError: false },
+      { role: 'assistant', content: big },
+      { role: 'user', content: 'next' },
+    ]
+    const { recentMessages } = splitHistoryForBudget(msgs, 4000)
+    assert.notEqual(recentMessages[0].role, 'tool')
+  })
+
+  it('capPromptText respects maxChars < 4000 and avoids splitting surrogate pairs', () => {
+    const emoji = '😀'.repeat(100)
+    const capped = capPromptText(emoji, 150)
+    assert.ok(capped.length <= 150)
+    assert.equal(capped.isWellFormed(), true)
+
+    const tiny = capPromptText(emoji, 11)
+    assert.ok(tiny.length <= 11)
+    assert.equal(tiny.isWellFormed(), true)
   })
 })

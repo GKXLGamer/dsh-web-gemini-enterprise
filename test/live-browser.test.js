@@ -109,6 +109,19 @@ describe('browser-refresh cookie helpers', () => {
     assert.deepEqual(merged.updated, ['SID', 'PORTAL'])
     assert.equal(merged.cookie, 'SID=new; KEEP=1; PORTAL=ok')
   })
+
+  it('mergeCdpCookies deduplicates updated and prioritizes exact portalHost over .google.com', () => {
+    const merged = mergeCdpCookies(
+      '',
+      [
+        { name: 'SID', value: 'portal-sid', domain: 'portal.example.com' },
+        { name: 'SID', value: 'google-sid', domain: '.google.com' },
+      ],
+      'portal.example.com'
+    )
+    assert.deepEqual(merged.updated, ['SID'])
+    assert.equal(merged.cookie, 'SID=portal-sid')
+  })
 })
 
 describe('LiveBrowserSession', () => {
@@ -152,6 +165,18 @@ describe('LiveBrowserSession', () => {
       await session.input({ type: 'insertText', text: 'hello' })
       assert.ok(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mousePressed'))
       assert.ok(sent.some((s) => s.method === 'Input.insertText' && s.params.text === 'hello'))
+
+      // Subframe navigatedWithinDocument should not overwrite main frame URL
+      emit('Page.frameNavigated', { frame: { id: 'main-1', url: PORTAL_URL } })
+      emit('Page.navigatedWithinDocument', { frameId: 'sub-2', url: 'https://sub.example.com/frame' })
+      assert.equal(session.getState().url, PORTAL_URL)
+
+      await session.stop()
+      const afterStop = session.getState()
+      assert.equal(afterStop.running, false)
+      assert.equal(afterStop.url, '')
+      assert.equal(afterStop.title, '')
+      assert.equal(afterStop.auth.captured, false)
     } finally {
       await session.stop()
       rmSync(dir, { recursive: true, force: true })
@@ -281,5 +306,17 @@ describe('browser-refresh process-group cleanup', () => {
     })
     await terminateProcess(child, 50, (pid, sig) => calls.push(['process.kill', pid, sig]))
     assert.deepEqual(calls, [['child.kill', 'SIGTERM']])
+  })
+
+  it('terminateProcess returns immediately when child.pid is missing', async () => {
+    const calls = []
+    const child = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => calls.push(['child.kill', sig]),
+    })
+    await terminateProcess(child, 30, (pid, sig) => calls.push(['process.kill', pid, sig]))
+    assert.deepEqual(calls, [])
   })
 })
