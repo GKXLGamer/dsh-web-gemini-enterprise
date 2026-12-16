@@ -974,4 +974,78 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.equal(noSess.ok, false)
     assert.equal(noSess.code, 'NO_SESSION')
   })
+
+  it('stream() waits for an in-flight compactSession() before planning and respects abort while waiting', async () => {
+    let sessionSeq = 0
+    let compactStartedResolve
+    const compactStarted = new Promise((r) => (compactStartedResolve = r))
+    let finishCompact
+    const compactGate = new Promise((r) => (finishCompact = r))
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        calls.push({ kind: 'createSession', name })
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = body.streamAssistRequest
+        const prompt = req.query.parts[0].text
+        calls.push({ kind: 'streamAssist', session: req.session, prompt })
+        if (prompt === COMPACT_PROMPT) {
+          compactStartedResolve()
+          await compactGate
+          return sseResponse('Summary: clean handoff.')
+        }
+        return sseResponse('Fresh reply')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+
+    const m1 = [{ role: 'user', content: 'Turn 1' }]
+    await collect(adapter.stream({ sessionId: 'chat-race', messages: m1, tools: [] }))
+    assert.equal(sessionSeq, 1)
+
+    // Start /gecompact and immediately fire stream() before compaction finishes
+    const compactPromise = adapter.compactSession('chat-race')
+    await compactStarted
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Fresh reply' }] },
+      { role: 'user', content: 'Immediate follow-up' },
+    ]
+    const abortedAc = new AbortController()
+    const abortedStream = collect(
+      adapter.stream({ sessionId: 'chat-race', messages: m2, tools: [], signal: abortedAc.signal })
+    )
+    abortedAc.abort()
+    const abortedEvents = await abortedStream
+    assert.equal(abortedEvents.at(-1)?.reason?.kind, 'aborted')
+
+    const streamPromise = collect(adapter.stream({ sessionId: 'chat-race', messages: m2, tools: [] }))
+    // While compacting, stream() must NOT have created s-2 or sent m2 to s-1
+    assert.equal(calls.filter((c) => c.kind === 'streamAssist').length, 2)
+    finishCompact()
+    const [compactRes, streamEvents] = await Promise.all([compactPromise, streamPromise])
+    assert.equal(compactRes.ok, true)
+    assert.equal(sessionSeq, 2)
+    assert.equal(streamEvents.find((c) => c.type === 'text-delta')?.text, 'Fresh reply')
+    const lastAssist = calls.filter((c) => c.kind === 'streamAssist').at(-1)
+    assert.equal(lastAssist.session, 'collections/default_collection/sessions/s-2')
+    assert.match(lastAssist.prompt, /Summary: clean handoff\./)
+    assert.match(lastAssist.prompt, /Immediate follow-up/)
+  })
 })
