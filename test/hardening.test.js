@@ -56,6 +56,12 @@ describe('loop-guard', () => {
     assert.equal(sig1, sig2)
     assert.equal(sig1, sig3)
     assert.notEqual(sig1, sigDiff)
+
+    const sigBlank = callSignature([{ name: 'ping', arguments: '   ' }])
+    const sigEmpty = callSignature([{ name: 'ping', arguments: '' }])
+    const sigObj = callSignature([{ name: 'ping', arguments: '{}' }])
+    assert.equal(sigBlank, sigEmpty)
+    assert.equal(sigBlank, sigObj)
   })
 
   it('updateCallHistory maintains a ring buffer and resets on non-tool turns', () => {
@@ -156,7 +162,10 @@ describe('trace', () => {
           text: `Cookie: SID=leaked_sid\n${'y'.repeat(1000)}`,
           thought: `key=${secretApiKey}`,
         },
-        parsed: { raw: `Authorization: Bearer leaked_bearer_999999` },
+        parsed: {
+          raw: `Authorization: Bearer leaked_bearer_999999`,
+          headers: { Cookie: 'raw_cookie', apiKey: 'raw_key', api_key: 'raw_key2', 'X-Goog-Api-Key': 'raw_xkey' },
+        },
         error: new Error(`SAPISIDHASH 123_leakedhash`),
         maxFiles: 3,
         maxFieldChars: 120,
@@ -181,9 +190,14 @@ describe('trace', () => {
       const data = JSON.parse(rawJson)
       assert.ok(data.prompt.length <= 120)
       assert.ok(data.reply.text.length <= 120)
+      assert.equal(data.parsed.headers.Cookie, '[REDACTED]')
+      assert.equal(data.parsed.headers.apiKey, '[REDACTED]')
+      assert.equal(data.parsed.headers.api_key, '[REDACTED]')
+      assert.equal(data.parsed.headers['X-Goog-Api-Key'], '[REDACTED]')
 
-      // Non-.json files and subdirectories must be ignored during pruning.
+      // Non-trace files (including unrelated .json) and subdirectories must be ignored during pruning.
       writeFileSync(join(traceDir, 'keep.txt'), 'keep')
+      writeFileSync(join(traceDir, 'unrelated.json'), '{}')
       mkdirSync(join(traceDir, 'subdir'))
 
       // Seed explicit mtimes so oldest-first pruning order is deterministic.
@@ -212,7 +226,8 @@ describe('trace', () => {
 
       const entries = readdirSync(traceDir)
       const jsonEntries = entries.filter((e) => e.endsWith('.json'))
-      assert.equal(jsonEntries.length, 3)
+      assert.equal(jsonEntries.length, 4)
+      assert.ok(jsonEntries.includes('unrelated.json'))
       assert.ok(!jsonEntries.includes(basename(old1)))
       assert.ok(!jsonEntries.includes(basename(old2)))
       assert.ok(jsonEntries.includes(basename(writtenPath)))

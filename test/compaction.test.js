@@ -148,9 +148,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       .filter((c) => c.type === 'reasoning-delta')
       .map((c) => c.text)
       .join('')
-    assert.match(reasoning, /Auto-compacted session/)
+    assert.match(reasoning, /Compacted session/)
     const reasoningEnd = t2.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
-    assert.match(reasoningEnd?.block?.text ?? '', /Auto-compacted session/)
+    assert.match(reasoningEnd?.block?.text ?? '', /Compacted session/)
     assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'Reply #3')
 
     // Turn 3 reuses s-2 without re-compacting (anti-loop compactFloor protects even with low threshold)
@@ -204,8 +204,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       { role: 'user', content: 'Still here?' },
     ]
     const out = await collect(adapter.stream({ sessionId: 'chat-2', messages: m2, tools: [] }))
-    assert.equal(sessionSeq, 2)
-    assert.equal(assistSessions.at(-1), 'collections/default_collection/sessions/s-2')
+    // Post-run compaction failed with 400, so session stays alive on s-1 without crashing
+    assert.equal(sessionSeq, 1)
+    assert.equal(assistSessions.at(-1), 'collections/default_collection/sessions/s-1')
     assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered')
   })
 
@@ -304,15 +305,28 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       { role: 'assistant', content: [{ type: 'tool-call', id: tc.id, name: 'read', arguments: tc.argumentsDelta }] },
       { role: 'tool', toolCallId: tc.id, content: 'file-contents', isError: false },
     ]
+    // Mid-run tool-result turn MUST NOT auto-compact; it finishes on s-1, then compacts right after 'All done'
     const t2 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m2, tools }))
+    assert.equal(sessionSeq, 1)
+    assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'All done')
+    assert.equal(assistPrompts.at(-1), COMPACT_PROMPT)
+
+    // Next user turn rolls into fresh s-2 (with AUTH retry on createSession) and includes DSH preamble/protocol/tools
+    const m3 = [
+      ...m2,
+      { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+      { role: 'user', content: 'Now edit a.js' },
+    ]
+    const t3 = await collect(adapter.stream({ sessionId: 'chat-tool', messages: m3, tools }))
     assert.equal(createAuthFailedOnce, true)
     assert.equal(sessionSeq, 2)
-    assert.equal(t2.find((c) => c.type === 'text-delta')?.text, 'All done')
-    // Compacted prompt includes the preceding assistant tool-call AND tool-result
+    assert.equal(t3.find((c) => c.type === 'text-delta')?.text, 'All done')
     const compacted = assistPrompts.at(-1)
     assert.match(compacted, /Summary: reading config\./)
-    assert.match(compacted, /<tool_call>/)
-    assert.match(compacted, /<tool_result id=/)
+    assert.match(compacted, /DeepSeek Harness/)
+    assert.match(compacted, /## How to use my tools/)
+    assert.match(compacted, /## Available tools/)
+    assert.match(compacted, /Now edit a\.js/)
   })
 
   it('compactSession (/gecompact) summarizes immediately and rolls next turn into a fresh Google session', async () => {
@@ -556,5 +570,482 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.equal(assists.length, 2)
     assert.ok(assists[1].prompt.length < assists[0].prompt.length)
     assert.match(assists[1].prompt, /Final prompt/)
+  })
+
+  it('preserves compacted summary without re-offloading raw history when over maxQueryChars', async () => {
+    let sessionSeq = 0
+    let uploads = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes(':uploadFile') || url.includes('upload.google.com')) {
+        uploads++
+        throw new Error('must not upload conversation-history.txt after compaction')
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        if (req.query.parts[0].text.includes('handoff brief')) return sseResponse('SUMMARY_MARKER: key state')
+        return sseResponse(assists.length === 1 ? 'First reply' : 'Compacted reply')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 50,
+        maxQueryChars: 6_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'Initial ' + 'A'.repeat(1_000) }]
+    await collect(adapter.stream({ sessionId: 'chat-compact-cap', messages: m1, tools: [] }))
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'First reply' }] },
+      { role: 'user', content: 'Follow-up ' + 'B'.repeat(7_000) },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-compact-cap', messages: m2, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Compacted reply')
+    assert.equal(uploads, 0)
+    assert.equal(sessionSeq, 2)
+    const finalAssist = assists.at(-1)
+    assert.deepEqual(finalAssist.fileIds, [])
+    assert.match(finalAssist.prompt, /SUMMARY_MARKER: key state/)
+    assert.ok(finalAssist.prompt.length <= 6_000)
+  })
+
+  it('does not offload turn-1 multi-user-message batches to conversation-history.txt', async () => {
+    let uploads = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ session: { name: 'collections/default_collection/sessions/s-1' } }),
+        }
+      }
+      if (url.includes(':uploadFile') || url.includes('upload.google.com')) {
+        uploads++
+        throw new Error('must not upload on turn 1')
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        return sseResponse('Turn 1 ok')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Actual user prompt ' + 'U'.repeat(5_000) },
+      { role: 'user', content: '<system-reminder>skills ' + 'S'.repeat(4_000) + '</system-reminder>' },
+      { role: 'user', content: 'MNEMON RUNTIME MEMORY SNAPSHOT ' + 'M'.repeat(4_000) },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-turn1', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Turn 1 ok')
+    assert.equal(uploads, 0)
+    assert.deepEqual(assists[0].fileIds, [])
+    assert.match(assists[0].prompt, /Actual user prompt/)
+  })
+
+  it('recovers from HTTP 400 FILE_SIZE_TOO_LARGE via inline trim without re-uploading history file', async () => {
+    let sessionSeq = 0
+    let uploadCount = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: true, status: 200, text: async () => '"projectNumber":"999"' }
+      }
+      if (url.includes(':uploadFile')) {
+        uploadCount++
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload/fin' }),
+          text: async () => '',
+        }
+      }
+      if (url.includes('/upload/fin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: `file-${uploadCount}` }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        if (assists.length === 1) {
+          return {
+            ok: false,
+            status: 400,
+            headers: new Headers(),
+            text: async () =>
+              JSON.stringify([
+                {
+                  error: {
+                    code: 400,
+                    message: 'Adding the file(s) conversation-history.txt would exceed the overall token limit.',
+                    details: [{ reason: 'FILE_SIZE_TOO_LARGE' }],
+                  },
+                },
+              ]),
+          }
+        }
+        return sseResponse('Recovered from FILE_SIZE_TOO_LARGE')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const msgs = [
+      { role: 'user', content: 'Old history ' + 'X'.repeat(20_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ack' }] },
+      { role: 'user', content: 'Latest question' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-file-400', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered from FILE_SIZE_TOO_LARGE')
+    assert.equal(uploadCount, 1)
+    assert.equal(assists.length, 2)
+    assert.deepEqual(assists[0].fileIds, ['file-1'])
+    assert.deepEqual(assists[1].fileIds, [])
+    assert.match(assists[1].prompt, /Latest question/)
+  })
+
+  it('retries AUTH via reloaded loadAuth before rotateAuth and resets state so offload fileIds and prefix are preserved', async () => {
+    const FRESH_CAP = makeAuth({
+      apiKey: 'AIzaSy' + 'E'.repeat(33),
+      cookie: 'SID=s2; HSID=h2; SSID=ss2; SAPISID=sap2; __Secure-1PSID=p2',
+      portalUrl: 'https://portal.example.com/u/0/home/cid/11111111-2222-3333-4444-555555555555',
+    })
+    let loadCount = 0
+    let rotateCalls = 0
+    let uploadFailedOnce = false
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('RotateCookies')) {
+        rotateCalls++
+        return { ok: false, status: 401, text: async () => 'unauth' }
+      }
+      if (url.includes('widgetCreateSession')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name: 'sessions/s-auth' } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) {
+        return { ok: true, status: 200, text: async () => '"projectNumber":"999111"' }
+      }
+      if (url.includes(':uploadFile')) {
+        if (!uploadFailedOnce) {
+          uploadFailedOnce = true
+          return { ok: false, status: 401, text: async () => '{"error":{"message":"UNAUTHENTICATED"}}' }
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload-auth' }),
+          text: async () => '',
+        }
+      }
+      if (url === 'https://discoveryengine.clients6.google.com/upload-auth') {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: 'file-hist-auth' }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ prompt: req.query.parts[0].text, fileIds: req.fileIds })
+        return sseResponse('OK after reloaded auth')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 10_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      {
+        loadAuth: async () => (++loadCount === 1 ? FAKE_CAP : FRESH_CAP),
+        fetchImpl,
+        logger: { info() {}, warn() {} },
+      }
+    )
+    const msgs = [
+      { role: 'user', content: 'Old ' + 'X'.repeat(6_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Old reply ' + 'Y'.repeat(6_000) }] },
+      { role: 'user', content: 'Latest' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-auth-offload', messages: msgs, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'OK after reloaded auth')
+    assert.equal(rotateCalls, 0)
+    assert.deepEqual(assists[0].fileIds, ['file-hist-auth'])
+    const reasoning = out.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')?.block?.text ?? ''
+    assert.equal((reasoning.match(/Offloaded earlier history/g) ?? []).length, 1)
+  })
+
+  it('uses maxQueryChars (not halved delta) when recovering CONTEXT_WINDOW_EXCEEDED on a reused session', async () => {
+    let sessionSeq = 0
+    const assists = []
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('/u/0/home/cid/')) return { ok: false, status: 500, text: async () => 'no portal' }
+      if (url.includes('widgetStreamAssist')) {
+        const req = JSON.parse(init.body).streamAssistRequest
+        assists.push({ session: req.session, prompt: req.query.parts[0].text })
+        if (assists.length === 2) {
+          return {
+            ok: false,
+            status: 400,
+            headers: new Headers(),
+            text: async () => '{"error":{"code":400,"details":[{"reason":"PROMPT_TOO_LARGE"}]}}',
+          }
+        }
+        return sseResponse(`Reply ${assists.length}`)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        maxQueryChars: 40_000,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'Context ' + 'A'.repeat(25_000) }]
+    await collect(adapter.stream({ sessionId: 'chat-reused-400', messages: m1, tools: [] }))
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] },
+      { role: 'user', content: 'Tiny delta' },
+    ]
+    const out = await collect(adapter.stream({ sessionId: 'chat-reused-400', messages: m2, tools: [] }))
+    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Reply 3')
+    assert.equal(sessionSeq, 2)
+    // Full prompt (~25k chars) fits under maxQueryChars (40k) without being shrunk to 16k
+    assert.ok(assists[2].prompt.length > 20_000)
+    assert.match(assists[2].prompt, /Tiny delta/)
+  })
+
+  it('carries forward compactFloor across turns and sets floor when consuming pendingSummary', async () => {
+    let sessionSeq = 0
+    const fetchImpl = async (url, init) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const text = JSON.parse(init.body).streamAssistRequest.query.parts[0].text
+        if (text === COMPACT_PROMPT) return sseResponse('Summary: ' + 'S'.repeat(200))
+        return sseResponse('OK')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 200,
+        compactThreshold: 0.25, // 50 tokens
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+    const m1 = [{ role: 'user', content: 'A'.repeat(240) }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m1, tools: [] }))
+    const compactRes = await adapter.compactSession('chat-floor')
+    assert.equal(compactRes.ok, true)
+
+    // Turn 2 consumes pendingSummary into s-2 and sets compactFloor
+    const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T2' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m2, tools: [] }))
+    assert.equal(sessionSeq, 2)
+
+    // Turn 3 and Turn 4 both stay on s-2 because compactFloor is carried forward
+    const m3 = [...m2, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T3' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m3, tools: [] }))
+    assert.equal(sessionSeq, 2)
+    const m4 = [...m3, { role: 'assistant', content: [{ type: 'text', text: 'OK' }] }, { role: 'user', content: 'T4' }]
+    await collect(adapter.stream({ sessionId: 'chat-floor', messages: m4, tools: [] }))
+    assert.equal(sessionSeq, 2)
+  })
+
+  it('returns BUSY from compactSession while stream() is active and skips #remember on purpose calls', async () => {
+    let releaseAssist
+    const assistStarted = new Promise((r) => {
+      releaseAssist = r
+    })
+    let finishAssist
+    const assistGate = new Promise((r) => {
+      finishAssist = r
+    })
+    let sessionSeq = 0
+    const fetchImpl = async (url) => {
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        releaseAssist()
+        await assistGate
+        return sseResponse('Done')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+
+    // Start stream() in flight
+    const p = collect(
+      adapter.stream({ sessionId: 'chat-busy', messages: [{ role: 'user', content: 'Hi' }], tools: [] })
+    )
+    await assistStarted
+    const busy = await adapter.compactSession('chat-busy')
+    assert.equal(busy.ok, false)
+    assert.equal(busy.code, 'BUSY')
+    finishAssist()
+    await p
+
+    // Purpose call does not store a session entry
+    await collect(
+      adapter.stream({
+        sessionId: 'chat-purpose-only',
+        purpose: 'title',
+        messages: [{ role: 'user', content: 'Title me' }],
+        tools: [],
+      })
+    )
+    const noSess = await adapter.compactSession('chat-purpose-only')
+    assert.equal(noSess.ok, false)
+    assert.equal(noSess.code, 'NO_SESSION')
+  })
+
+  it('stream() waits for an in-flight compactSession() before planning and respects abort while waiting', async () => {
+    let sessionSeq = 0
+    let compactStartedResolve
+    const compactStarted = new Promise((r) => (compactStartedResolve = r))
+    let finishCompact
+    const compactGate = new Promise((r) => (finishCompact = r))
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+        calls.push({ kind: 'createSession', name })
+        return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        const req = body.streamAssistRequest
+        const prompt = req.query.parts[0].text
+        calls.push({ kind: 'streamAssist', session: req.session, prompt })
+        if (prompt === COMPACT_PROMPT) {
+          compactStartedResolve()
+          await compactGate
+          return sseResponse('Summary: clean handoff.')
+        }
+        return sseResponse('Fresh reply')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+    const adapter = new GeminiEnterpriseAdapter(
+      {
+        providerId: 'gemini-enterprise-web',
+        webSearch: false,
+        contextWindow: 1_048_576,
+        compactThreshold: 0,
+        requestTimeoutMs: 30_000,
+        timeZone: 'UTC',
+        browserRefresh: false,
+      },
+      { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
+    )
+
+    const m1 = [{ role: 'user', content: 'Turn 1' }]
+    await collect(adapter.stream({ sessionId: 'chat-race', messages: m1, tools: [] }))
+    assert.equal(sessionSeq, 1)
+
+    // Start /gecompact and immediately fire stream() before compaction finishes
+    const compactPromise = adapter.compactSession('chat-race')
+    await compactStarted
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Fresh reply' }] },
+      { role: 'user', content: 'Immediate follow-up' },
+    ]
+    const abortedAc = new AbortController()
+    const abortedStream = collect(
+      adapter.stream({ sessionId: 'chat-race', messages: m2, tools: [], signal: abortedAc.signal })
+    )
+    abortedAc.abort()
+    const abortedEvents = await abortedStream
+    assert.equal(abortedEvents.at(-1)?.reason?.kind, 'aborted')
+
+    const streamPromise = collect(adapter.stream({ sessionId: 'chat-race', messages: m2, tools: [] }))
+    // While compacting, stream() must NOT have created s-2 or sent m2 to s-1
+    assert.equal(calls.filter((c) => c.kind === 'streamAssist').length, 2)
+    finishCompact()
+    const [compactRes, streamEvents] = await Promise.all([compactPromise, streamPromise])
+    assert.equal(compactRes.ok, true)
+    assert.equal(sessionSeq, 2)
+    assert.equal(streamEvents.find((c) => c.type === 'text-delta')?.text, 'Fresh reply')
+    const lastAssist = calls.filter((c) => c.kind === 'streamAssist').at(-1)
+    assert.equal(lastAssist.session, 'collections/default_collection/sessions/s-2')
+    assert.match(lastAssist.prompt, /Summary: clean handoff\./)
+    assert.match(lastAssist.prompt, /Immediate follow-up/)
   })
 })

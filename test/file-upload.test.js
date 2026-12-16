@@ -51,6 +51,36 @@ describe('fileBlocks', () => {
       { path: csvPath, name: 'metrics.csv', mimeType: 'text/csv' },
     ])
   })
+
+  it('allows explicit mediaType on file blocks even for extensions outside NATIVE_UPLOAD_MIME', () => {
+    const root = '/tmp/dsh-test-home/attachments/v1/files'
+    const sha = 'c'.repeat(64)
+    const found = fileBlocks(
+      [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'file',
+              attachment: {
+                attachmentId: `sha256:${sha}`,
+                name: 'payload.custombin',
+                mediaType: 'application/x-custom',
+              },
+            },
+          ],
+        },
+      ],
+      root
+    )
+    assert.deepEqual(found, [
+      {
+        path: `${root}/cc/${sha}/payload.custombin`,
+        name: 'payload.custombin',
+        mimeType: 'application/x-custom',
+      },
+    ])
+  })
 })
 
 describe('GeminiEnterpriseAdapter native file upload', () => {
@@ -201,6 +231,200 @@ describe('GeminiEnterpriseAdapter native file upload', () => {
       assert.deepEqual(streamBodies[0].streamAssistRequest.fileIds, ['file_pptx_1'])
       assert.match(streamBodies[0].streamAssistRequest.query.parts[0].text, /slides\.pptx/)
       assert.ok(chunks.some((c) => c.type === 'text-delta' && c.text.includes('Inspected slides.pptx')))
+    } finally {
+      await rm(ws, { recursive: true, force: true })
+    }
+  })
+
+  it('upload_to_gemini rejects paths and symlinks outside workingDirectory', async () => {
+    const ws = await mkdtemp(join(tmpdir(), 'ge-ws-confine-'))
+    const outside = await mkdtemp(join(tmpdir(), 'ge-outside-confine-'))
+    try {
+      const secretPath = join(outside, 'secret.txt')
+      await writeFile(secretPath, 'top-secret')
+      const linkPath = join(ws, 'link.txt')
+      await symlink(secretPath, linkPath)
+
+      const adapter = new GeminiEnterpriseAdapter(
+        { portalUrl: PORTAL, traceMode: 'off', requestTimeoutMs: 30_000, maxQueryChars: 120_000 },
+        {
+          loadAuth: async () => cap(),
+          fetchImpl: async () => {
+            throw new Error('no fetch')
+          },
+          logger: { info() {}, warn() {} },
+        }
+      )
+      const tool = createUploadToGeminiTool(adapter)
+
+      await assert.rejects(
+        () => tool.execute({ file_path: secretPath }, { workingDirectory: ws, sessionId: 's1' }),
+        /outside workspace/
+      )
+      await assert.rejects(
+        () => tool.execute({ file_path: 'link.txt' }, { workingDirectory: ws, sessionId: 's1' }),
+        /outside workspace/
+      )
+    } finally {
+      await rm(ws, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('skips pending uploads on purpose turns, isolates __default__ queue, and re-queues on pre-stream failure', async () => {
+    const ws = await mkdtemp(join(tmpdir(), 'ge-ws-queue-'))
+    try {
+      const docA = join(ws, 'a.txt')
+      const docB = join(ws, 'b.txt')
+      await writeFile(docA, 'hello a')
+      await writeFile(docB, 'hello b')
+
+      let failNextAssist = false
+      const uploadedNames = []
+      const fetchImpl = async (url, init = {}) => {
+        const u = String(url)
+        if (u.includes('/cid/')) return new Response('"projectNumber":"1234567890"', { status: 200 })
+        if (u.includes('widgetCreateSession'))
+          return new Response(JSON.stringify({ session: { name: 'sessions/sq' } }), { status: 200 })
+        if (u.includes(':uploadFile')) {
+          uploadedNames.push(init.headers['x-goog-upload-file-name'])
+          return new Response('', {
+            status: 200,
+            headers: { 'x-goog-upload-url': 'https://discoveryengine.googleapis.com/upload/sq' },
+          })
+        }
+        if (u === 'https://discoveryengine.googleapis.com/upload/sq') {
+          return new Response(JSON.stringify({ fileId: `file_${uploadedNames.length}` }), { status: 200 })
+        }
+        if (u.includes('widgetStreamAssist')) {
+          if (failNextAssist) {
+            failNextAssist = false
+            return new Response('{"error":{"message":"boom"}}', { status: 500 })
+          }
+          return sseJson({
+            streamAssistResponse: {
+              answer: { replies: [{ groundedContent: { content: { text: 'OK' } } }] },
+            },
+          })
+        }
+        throw new Error(`unexpected fetch: ${u}`)
+      }
+
+      const adapter = new GeminiEnterpriseAdapter(
+        { portalUrl: PORTAL, traceMode: 'off', requestTimeoutMs: 30_000, maxQueryChars: 120_000 },
+        { loadAuth: async () => cap(), fetchImpl, logger: { info() {}, warn() {} } }
+      )
+      const tool = createUploadToGeminiTool(adapter)
+      await tool.execute({ file_path: 'a.txt' }, { workingDirectory: ws, sessionId: 'sess-q' })
+      await tool.execute({ file_path: 'b.txt' }, { workingDirectory: ws }) // queued under __default__
+
+      // 1) Purpose call must not drain sess-q's queue
+      for await (const _ of adapter.stream({
+        model: 'auto',
+        sessionId: 'sess-q',
+        purpose: 'title',
+        messages: [{ role: 'user', content: 'Generate title' }],
+        tools: [],
+      })) {
+      }
+      assert.deepEqual(uploadedNames, [])
+
+      // 2) Failed turn before live.open must re-queue a.txt (and must not drain __default__'s b.txt)
+      failNextAssist = true
+      const failed = []
+      for await (const c of adapter.stream({
+        model: 'auto',
+        sessionId: 'sess-q',
+        messages: [{ role: 'user', content: 'Use a.txt' }],
+        tools: [],
+      })) {
+        failed.push(c)
+      }
+      assert.equal(failed.at(-1)?.reason?.kind, 'error')
+      assert.deepEqual(uploadedNames, ['a.txt'])
+
+      // 3) Retry for sess-q uploads a.txt again, still not b.txt
+      for await (const _ of adapter.stream({
+        model: 'auto',
+        sessionId: 'sess-q',
+        messages: [{ role: 'user', content: 'Use a.txt' }],
+        tools: [],
+      })) {
+      }
+      assert.deepEqual(uploadedNames, ['a.txt', 'a.txt'])
+
+      // 4) Call without sessionId drains __default__ (b.txt)
+      for await (const _ of adapter.stream({
+        model: 'auto',
+        messages: [{ role: 'user', content: 'Use b.txt' }],
+        tools: [],
+      })) {
+      }
+      assert.deepEqual(uploadedNames, ['a.txt', 'a.txt', 'b.txt'])
+    } finally {
+      await rm(ws, { recursive: true, force: true })
+    }
+  })
+
+  it('re-throws NOT_FOUND during queued file upload so stream() recovers in a fresh Google session', async () => {
+    const ws = await mkdtemp(join(tmpdir(), 'ge-ws-404-'))
+    try {
+      await writeFile(join(ws, 'data.csv'), 'k,v\n1,2\n')
+      let sessionSeq = 0
+      let uploadAttempts = 0
+      const streamBodies = []
+      const fetchImpl = async (url, init = {}) => {
+        const u = String(url)
+        if (u.includes('/cid/')) return new Response('"projectNumber":"1234567890"', { status: 200 })
+        if (u.includes('widgetCreateSession')) {
+          return new Response(JSON.stringify({ session: { name: `sessions/s-${++sessionSeq}` } }), { status: 200 })
+        }
+        if (u.includes(':uploadFile')) {
+          uploadAttempts++
+          if (uploadAttempts === 1) {
+            return new Response('{"error":{"code":404,"message":"Session not found"}}', { status: 404 })
+          }
+          return new Response('', {
+            status: 200,
+            headers: { 'x-goog-upload-url': 'https://discoveryengine.googleapis.com/upload/s2' },
+          })
+        }
+        if (u === 'https://discoveryengine.googleapis.com/upload/s2') {
+          return new Response(JSON.stringify({ fileId: 'file_csv_2' }), { status: 200 })
+        }
+        if (u.includes('widgetStreamAssist')) {
+          streamBodies.push(JSON.parse(init.body))
+          return sseJson({
+            streamAssistResponse: {
+              answer: { replies: [{ groundedContent: { content: { text: `Reply ${streamBodies.length}` } } }] },
+            },
+          })
+        }
+        throw new Error(`unexpected fetch: ${u}`)
+      }
+
+      const adapter = new GeminiEnterpriseAdapter(
+        { portalUrl: PORTAL, traceMode: 'off', requestTimeoutMs: 30_000, maxQueryChars: 120_000 },
+        { loadAuth: async () => cap(), fetchImpl, logger: { info() {}, warn() {} } }
+      )
+      const m1 = [{ role: 'user', content: 'Hi' }]
+      for await (const _ of adapter.stream({ model: 'auto', sessionId: 'sess-404', messages: m1, tools: [] })) {
+      }
+      assert.equal(sessionSeq, 1)
+
+      const tool = createUploadToGeminiTool(adapter)
+      await tool.execute({ file_path: 'data.csv' }, { workingDirectory: ws, sessionId: 'sess-404' })
+
+      const m2 = [
+        ...m1,
+        { role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] },
+        { role: 'user', content: 'Analyze' },
+      ]
+      for await (const _ of adapter.stream({ model: 'auto', sessionId: 'sess-404', messages: m2, tools: [] })) {
+      }
+      assert.equal(sessionSeq, 2)
+      assert.equal(uploadAttempts, 2)
+      assert.deepEqual(streamBodies[1].streamAssistRequest.fileIds, ['file_csv_2'])
     } finally {
       await rm(ws, { recursive: true, force: true })
     }
