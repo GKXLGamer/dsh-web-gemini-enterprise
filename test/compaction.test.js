@@ -457,39 +457,23 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.match(assists[2].prompt, /Second turn/)
   })
 
-  it('offloads oversized history to conversation-history.txt via uploadFile when over maxQueryChars', async () => {
+  it('prunes old tool results first and omits oversized older turns without uploading conversation-history.txt', async () => {
     let sessionSeq = 0
-    let uploadedBytes = 0
+    let uploads = 0
     const assists = []
     const fetchImpl = async (url, init) => {
       if (url.includes('widgetCreateSession')) {
         const name = `collections/default_collection/sessions/s-${++sessionSeq}`
         return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
       }
-      if (url.includes('/u/0/home/cid/')) {
-        return { ok: true, status: 200, text: async () => '"projectNumber":"999111"' }
-      }
-      if (url.includes(':uploadFile')) {
-        return {
-          ok: true,
-          status: 200,
-          headers: {
-            get: (k) =>
-              k.toLowerCase() === 'x-goog-upload-url'
-                ? 'https://discoveryengine.clients6.google.com/upload-target'
-                : null,
-          },
-          text: async () => '',
-        }
-      }
-      if (url === 'https://discoveryengine.clients6.google.com/upload-target') {
-        uploadedBytes = Buffer.byteLength(init.body)
-        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: 'file-hist-1' }) }
+      if (url.includes(':uploadFile') || url.includes('upload-target')) {
+        uploads++
+        throw new Error('must not auto-upload conversation-history.txt')
       }
       if (url.includes('widgetStreamAssist')) {
         const req = JSON.parse(init.body).streamAssistRequest
         assists.push({ session: req.session, prompt: req.query.parts[0].text, fileIds: req.fileIds })
-        return sseResponse('Recovered with file offload')
+        return sseResponse('Recovered with tiered replay')
       }
       throw new Error(`unexpected url: ${url}`)
     }
@@ -506,18 +490,45 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       },
       { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} } }
     )
-    const msgs = [
+    // Case 1: oversized old tool result gets deterministically stubbed and fits without dropping turns
+    const toolMsgs = [
+      { role: 'user', content: 'Inspect big file' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"big.js"}' }],
+      },
+      { role: 'tool', toolCallId: 'c1', content: 'L'.repeat(15_000) },
+      { role: 'assistant', content: [{ type: 'text', text: 'Read big.js.' }] },
+      { role: 'user', content: 'Turn 2' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 2' }] },
+      { role: 'user', content: 'Turn 3' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 3' }] },
+      { role: 'user', content: 'Turn 4' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Reply 4' }] },
+      { role: 'user', content: 'Latest tool question' },
+    ]
+    const out1 = await collect(adapter.stream({ sessionId: 'chat-prune', messages: toolMsgs, tools: [] }))
+    assert.equal(out1.find((c) => c.type === 'text-delta')?.text, 'Recovered with tiered replay')
+    assert.equal(uploads, 0)
+    assert.deepEqual(assists[0].fileIds, [])
+    assert.ok(assists[0].prompt.length <= 10_000)
+    assert.match(assists[0].prompt, /read output omitted \(15000 chars\)/)
+    assert.match(assists[0].prompt, /Inspect big file/)
+    assert.match(assists[0].prompt, /Latest tool question/)
+
+    // Case 2: oversized prose history omits older turns and points to session_event_search (no file upload)
+    const proseMsgs = [
       { role: 'user', content: 'Old turn 1: ' + 'X'.repeat(6000) },
       { role: 'assistant', content: [{ type: 'text', text: 'Old reply 1: ' + 'Y'.repeat(6000) }] },
-      { role: 'user', content: 'Latest question' },
+      { role: 'user', content: 'Latest prose question' },
     ]
-    const out = await collect(adapter.stream({ sessionId: 'chat-offload', messages: msgs, tools: [] }))
-    assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered with file offload')
-    assert.ok(uploadedBytes > 5_000)
-    assert.deepEqual(assists[0].fileIds, ['file-hist-1'])
-    assert.ok(assists[0].prompt.length <= 10_000)
-    assert.match(assists[0].prompt, /conversation-history\.txt/)
-    assert.match(assists[0].prompt, /Latest question/)
+    const out2 = await collect(adapter.stream({ sessionId: 'chat-omit', messages: proseMsgs, tools: [] }))
+    assert.equal(out2.find((c) => c.type === 'text-delta')?.text, 'Recovered with tiered replay')
+    assert.equal(uploads, 0)
+    assert.deepEqual(assists[1].fileIds, [])
+    assert.ok(assists[1].prompt.length <= 10_000)
+    assert.match(assists[1].prompt, /session_event_search/)
+    assert.match(assists[1].prompt, /Latest prose question/)
   })
 
   it('recovers automatically from HTTP 400 PROMPT_TOO_LARGE in a fresh session', async () => {
@@ -738,14 +749,14 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     ]
     const out = await collect(adapter.stream({ sessionId: 'chat-file-400', messages: msgs, tools: [] }))
     assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'Recovered from FILE_SIZE_TOO_LARGE')
-    assert.equal(uploadCount, 1)
+    assert.equal(uploadCount, 0)
     assert.equal(assists.length, 2)
-    assert.deepEqual(assists[0].fileIds, ['file-1'])
+    assert.deepEqual(assists[0].fileIds, [])
     assert.deepEqual(assists[1].fileIds, [])
     assert.match(assists[1].prompt, /Latest question/)
   })
 
-  it('retries AUTH via reloaded loadAuth before rotateAuth and resets state so offload fileIds and prefix are preserved', async () => {
+  it('retries AUTH via reloaded loadAuth before rotateAuth and resets state so compacted replay prefix is not duplicated', async () => {
     const FRESH_CAP = makeAuth({
       apiKey: 'AIzaSy' + 'E'.repeat(33),
       cookie: 'SID=s2; HSID=h2; SSID=ss2; SAPISID=sap2; __Secure-1PSID=p2',
@@ -753,7 +764,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     })
     let loadCount = 0
     let rotateCalls = 0
-    let uploadFailedOnce = false
+    let assistFailedOnce = false
     const assists = []
     const fetchImpl = async (url, init) => {
       if (url.includes('RotateCookies')) {
@@ -763,25 +774,11 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       if (url.includes('widgetCreateSession')) {
         return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name: 'sessions/s-auth' } }) }
       }
-      if (url.includes('/u/0/home/cid/')) {
-        return { ok: true, status: 200, text: async () => '"projectNumber":"999111"' }
-      }
-      if (url.includes(':uploadFile')) {
-        if (!uploadFailedOnce) {
-          uploadFailedOnce = true
+      if (url.includes('widgetStreamAssist')) {
+        if (!assistFailedOnce) {
+          assistFailedOnce = true
           return { ok: false, status: 401, text: async () => '{"error":{"message":"UNAUTHENTICATED"}}' }
         }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Headers({ 'x-goog-upload-url': 'https://discoveryengine.clients6.google.com/upload-auth' }),
-          text: async () => '',
-        }
-      }
-      if (url === 'https://discoveryengine.clients6.google.com/upload-auth') {
-        return { ok: true, status: 200, text: async () => JSON.stringify({ fileId: 'file-hist-auth' }) }
-      }
-      if (url.includes('widgetStreamAssist')) {
         const req = JSON.parse(init.body).streamAssistRequest
         assists.push({ prompt: req.query.parts[0].text, fileIds: req.fileIds })
         return sseResponse('OK after reloaded auth')
@@ -813,9 +810,9 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     const out = await collect(adapter.stream({ sessionId: 'chat-auth-offload', messages: msgs, tools: [] }))
     assert.equal(out.find((c) => c.type === 'text-delta')?.text, 'OK after reloaded auth')
     assert.equal(rotateCalls, 0)
-    assert.deepEqual(assists[0].fileIds, ['file-hist-auth'])
+    assert.deepEqual(assists[0].fileIds, [])
     const reasoning = out.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')?.block?.text ?? ''
-    assert.equal((reasoning.match(/Offloaded earlier history/g) ?? []).length, 1)
+    assert.equal((reasoning.match(/Compacted replay:/g) ?? []).length, 1)
   })
 
   it('uses maxQueryChars (not halved delta) when recovering CONTEXT_WINDOW_EXCEEDED on a reused session', async () => {
