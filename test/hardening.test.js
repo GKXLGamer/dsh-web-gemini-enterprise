@@ -465,4 +465,94 @@ describe('GeminiEnterpriseAdapter hardening integration', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('preserves Google session on lone trailing </assistant> and still resets on hallucinated continuation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-adapter-closing-tag-'))
+    const traceDir = join(root, 'traces')
+    let created = 0
+    const usedSessions = []
+    let turn = 0
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url.includes('widgetCreateSession')) {
+        created++
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ session: { name: `sessions/s-ct-${created}` } }),
+        }
+      }
+      if (url.includes('widgetStreamAssist')) {
+        usedSessions.push(body.streamAssistRequest.session)
+        turn++
+        if (turn === 1) {
+          return sseText('<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>\n</assistant>')
+        }
+        if (turn === 2) {
+          return sseText(
+            '<tool_call>{"name":"read","arguments":{"file_path":"b.js"}}</tool_call>\n</assistant>\n<tool_result id="fake" name="read">hallucinated</tool_result>'
+          )
+        }
+        return sseText('Done.')
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }
+
+    const tools = [
+      {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+      },
+    ]
+
+    try {
+      const adapter = new GeminiEnterpriseAdapter(
+        {
+          providerId: 'gemini-enterprise-web',
+          webSearch: false,
+          contextWindow: 1_000_000,
+          compactThreshold: 0,
+          requestTimeoutMs: 30_000,
+          timeZone: 'UTC',
+          browserRefresh: false,
+          traceMode: 'anomalies',
+          traceMaxFiles: 10,
+        },
+        { loadAuth: async () => FAKE_CAP, fetchImpl, logger: { info() {}, warn() {} }, traceDir }
+      )
+
+      const history = [{ role: 'user', content: 'Inspect files' }]
+
+      // Turn 1: lone trailing </assistant> should NOT write a truncated trace or drop the session.
+      const c1 = await collect(adapter.stream({ sessionId: 'sess-ct', model: 'auto', messages: history, tools }))
+      const tc1 = c1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block
+      assert.equal(tc1.name, 'read')
+      assert.equal(created, 1)
+      assert.equal(readdirSync(root).includes('traces') ? readdirSync(traceDir).length : 0, 0)
+
+      history.push({ role: 'assistant', content: [tc1] })
+      history.push({ role: 'tool', toolCallId: tc1.id, content: 'contents of a.js', isError: false })
+
+      // Turn 2: reuses s-ct-1, then emits hallucinated continuation -> records truncated trace and drops session.
+      const c2 = await collect(adapter.stream({ sessionId: 'sess-ct', model: 'auto', messages: history, tools }))
+      const tc2 = c2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block
+      assert.equal(usedSessions[1], 'sessions/s-ct-1')
+      assert.equal(created, 1)
+      const traces = readdirSync(traceDir).filter((f) => f.endsWith('.json'))
+      assert.equal(traces.length, 1)
+      assert.match(traces[0], /truncated/)
+
+      history.push({ role: 'assistant', content: [tc2] })
+      history.push({ role: 'tool', toolCallId: tc2.id, content: 'contents of b.js', isError: false })
+
+      // Turn 3: starts in a fresh Google session because turn 2 genuinely hallucinated a continuation.
+      const c3 = await collect(adapter.stream({ sessionId: 'sess-ct', model: 'auto', messages: history, tools }))
+      assert.equal(c3.find((c) => c.type === 'finish').reason.kind, 'stop')
+      assert.equal(created, 2)
+      assert.equal(usedSessions[2], 'sessions/s-ct-2')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
