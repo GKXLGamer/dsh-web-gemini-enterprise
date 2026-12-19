@@ -211,6 +211,32 @@ describe('parseReply', () => {
     assert.equal(text, 'Hello world.')
   })
 
+  it('strips a lone trailing </assistant> wrapper at EOF without flagging truncation', () => {
+    const withTools = parseReply(
+      '<tool_call>{"name":"read","arguments":{"file_path":"a.js"}}</tool_call>\n</assistant>\n',
+      new Set(['read'])
+    )
+    assert.equal(withTools.truncated, false)
+    assert.equal(withTools.text, '')
+    assert.equal(withTools.calls.length, 1)
+    assert.equal(withTools.calls[0].name, 'read')
+
+    const wrapped = parseReply('<assistant>\nHello world.\n</assistant>   ')
+    assert.equal(wrapped.truncated, false)
+    assert.equal(wrapped.calls.length, 0)
+    assert.equal(wrapped.text, 'Hello world.')
+
+    const bareJson = parseReply('{"name":"bash","arguments":{"command":"ls"}}\n</assistant>', new Set(['bash']))
+    assert.equal(bareJson.truncated, false)
+    assert.equal(bareJson.text, '')
+    assert.equal(bareJson.calls.length, 1)
+    assert.equal(bareJson.calls[0].name, 'bash')
+
+    const withContinuation = parseReply('Done.\n</assistant>\n<user>Next</user>')
+    assert.equal(withContinuation.truncated, true)
+    assert.equal(withContinuation.text, 'Done.')
+  })
+
   it('does not truncate protocol tags inside fenced code blocks or tool arguments', () => {
     const fenced = [
       'Example transcript:',

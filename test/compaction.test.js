@@ -1048,4 +1048,96 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.match(lastAssist.prompt, /Summary: clean handoff\./)
     assert.match(lastAssist.prompt, /Immediate follow-up/)
   })
+
+  it('triggers idleTimeoutMs on silent streamAssist stall, records telemetry trace, and rotates after 2 consecutive timeouts', async () => {
+    const { mkdtemp, readdir, readFile, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const traceDir = await mkdtemp(join(tmpdir(), 'ge-timeout-telemetry-'))
+    let sessionSeq = 0
+    let assistCalls = 0
+    const sessionsSeen = []
+    const warnings = []
+    try {
+      const fetchImpl = async (url, init) => {
+        if (url.includes('widgetCreateSession')) {
+          const name = `collections/default_collection/sessions/s-${++sessionSeq}`
+          return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
+        }
+        if (url.includes('widgetStreamAssist')) {
+          assistCalls++
+          const req = JSON.parse(init.body).streamAssistRequest
+          sessionsSeen.push(req.session)
+          if (assistCalls === 1) return sseResponse('Turn 1 ok')
+          if (assistCalls === 2 || assistCalls === 3) {
+            return new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+            })
+          }
+          return sseResponse('Recovered on fresh session')
+        }
+        throw new Error(`unexpected url: ${url}`)
+      }
+
+      const adapter = new GeminiEnterpriseAdapter(
+        {
+          providerId: 'gemini-enterprise-web',
+          webSearch: false,
+          contextWindow: 1_048_576,
+          compactThreshold: 0,
+          requestTimeoutMs: 5_000,
+          idleTimeoutMs: 60,
+          timeZone: 'UTC',
+          browserRefresh: false,
+          traceMode: 'anomalies',
+        },
+        {
+          loadAuth: async () => FAKE_CAP,
+          fetchImpl,
+          traceDir,
+          logger: { info() {}, warn: (m) => warnings.push(String(m)) },
+        }
+      )
+
+      const m1 = [{ role: 'user', content: 'Turn 1' }]
+      const r1 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m1, tools: [] }))
+      assert.equal(r1.find((c) => c.type === 'text-delta')?.text, 'Turn 1 ok')
+
+      const m2 = [
+        ...m1,
+        { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 ok' }] },
+        { role: 'user', content: 'Turn 2' },
+      ]
+      // 1st consecutive timeout: preserves s-1
+      const r2 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
+      assert.equal(r2.at(-1)?.reason?.failure?.code, 'TIMEOUT')
+      assert.equal(sessionsSeen[1], 'collections/default_collection/sessions/s-1')
+
+      // 2nd consecutive timeout on s-1: triggers rotation
+      const r3 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
+      assert.equal(r3.at(-1)?.reason?.failure?.code, 'TIMEOUT')
+      assert.equal(sessionsSeen[2], 'collections/default_collection/sessions/s-1')
+      assert.ok(warnings.some((w) => w.includes('rotating Google session') && w.includes('2 consecutive timeouts')))
+      assert.ok(
+        warnings.some((w) => w.includes('[ttfb elapsed=') && w.includes('chunks=0') && w.includes('reused=true'))
+      )
+
+      // Next attempt starts in a fresh session s-2
+      const r4 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
+      assert.equal(r4.find((c) => c.type === 'text-delta')?.text, 'Recovered on fresh session')
+      assert.equal(sessionsSeen[3], 'collections/default_collection/sessions/s-2')
+
+      // Verify telemetry was written to error-timeout trace
+      const files = (await readdir(traceDir)).filter((f) => f.includes('error-timeout'))
+      assert.equal(files.length, 2)
+      const trace = JSON.parse(await readFile(join(traceDir, files[0]), 'utf8'))
+      assert.equal(trace.telemetry.timeoutKind, 'ttfb')
+      assert.equal(trace.telemetry.chunkCount, 0)
+      assert.equal(trace.telemetry.ttfbMs, null)
+      assert.equal(trace.telemetry.reusedSession, true)
+      assert.ok(trace.telemetry.elapsedMs >= 40)
+    } finally {
+      await rm(traceDir, { recursive: true, force: true })
+    }
+  })
 })
