@@ -400,7 +400,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.match(reasoningEnd?.block?.text ?? '', /Compacted session/)
   })
 
-  it('preserves Google session on TIMEOUT so next turn sends delta instead of fullPrompt', async () => {
+  it('rotates Google session immediately on TIMEOUT and sends Connection: close on streamAssist', async () => {
     let sessionSeq = 0
     const assists = []
     let shouldTimeout = false
@@ -411,6 +411,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
         return { ok: true, status: 200, text: async () => JSON.stringify({ session: { name } }) }
       }
       if (url.includes('widgetStreamAssist')) {
+        assert.equal(init.headers?.connection, 'close')
         const req = body.streamAssistRequest
         assists.push({ session: req.session, prompt: req.query.parts[0].text })
         if (shouldTimeout) {
@@ -448,12 +449,12 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     const failed = await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m2, tools: [] }))
     assert.equal(failed.at(-1)?.reason?.failure?.code, 'TIMEOUT')
 
-    // Retry after timeout reuses s-1 and sends only the delta, not First turn
+    // Retry after timeout rotates to fresh s-2 instead of burning a second timeout on wedged s-1
     const ok = await collect(adapter.stream({ sessionId: 'chat-timeout', messages: m2, tools: [] }))
-    assert.equal(sessionSeq, 1)
+    assert.equal(sessionSeq, 2)
     assert.equal(ok.find((c) => c.type === 'text-delta')?.text, 'Reply 3')
-    assert.equal(assists[2].session, 'collections/default_collection/sessions/s-1')
-    assert.doesNotMatch(assists[2].prompt, /First turn/)
+    assert.equal(assists[2].session, 'collections/default_collection/sessions/s-2')
+    assert.match(assists[2].prompt, /First turn/)
     assert.match(assists[2].prompt, /Second turn/)
   })
 
@@ -1046,7 +1047,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
     assert.match(lastAssist.prompt, /Immediate follow-up/)
   })
 
-  it('triggers idleTimeoutMs on silent streamAssist stall, records telemetry trace, and rotates after 2 consecutive timeouts', async () => {
+  it('triggers idleTimeoutMs on silent streamAssist stall, records telemetry trace, and rotates immediately on 1st timeout', async () => {
     const { mkdtemp, readdir, readFile, rm } = await import('node:fs/promises')
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
@@ -1066,7 +1067,7 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
           const req = JSON.parse(init.body).streamAssistRequest
           sessionsSeen.push(req.session)
           if (assistCalls === 1) return sseResponse('Turn 1 ok')
-          if (assistCalls === 2 || assistCalls === 3) {
+          if (assistCalls === 2) {
             return new Promise((_resolve, reject) => {
               init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
             })
@@ -1105,28 +1106,29 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
         { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 ok' }] },
         { role: 'user', content: 'Turn 2' },
       ]
-      // 1st consecutive timeout: preserves s-1
+      // 1st timeout on s-1 triggers immediate rotation
       const r2 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
       assert.equal(r2.at(-1)?.reason?.failure?.code, 'TIMEOUT')
       assert.equal(sessionsSeen[1], 'collections/default_collection/sessions/s-1')
-
-      // 2nd consecutive timeout on s-1: triggers rotation
-      const r3 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
-      assert.equal(r3.at(-1)?.reason?.failure?.code, 'TIMEOUT')
-      assert.equal(sessionsSeen[2], 'collections/default_collection/sessions/s-1')
-      assert.ok(warnings.some((w) => w.includes('rotating Google session') && w.includes('2 consecutive timeouts')))
+      assert.ok(warnings.some((w) => w.includes('rotating Google session') && w.includes('1 consecutive timeouts')))
       assert.ok(
-        warnings.some((w) => w.includes('[ttfb elapsed=') && w.includes('chunks=0') && w.includes('reused=true'))
+        warnings.some(
+          (w) =>
+            w.includes('[ttfb elapsed=') &&
+            w.includes('chunks=0') &&
+            w.includes('state=none') &&
+            w.includes('reused=true')
+        )
       )
 
       // Next attempt starts in a fresh session s-2
-      const r4 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
-      assert.equal(r4.find((c) => c.type === 'text-delta')?.text, 'Recovered on fresh session')
-      assert.equal(sessionsSeen[3], 'collections/default_collection/sessions/s-2')
+      const r3 = await collect(adapter.stream({ sessionId: 'chat-idle', messages: m2, tools: [] }))
+      assert.equal(r3.find((c) => c.type === 'text-delta')?.text, 'Recovered on fresh session')
+      assert.equal(sessionsSeen[2], 'collections/default_collection/sessions/s-2')
 
       // Verify telemetry was written to error-timeout trace
       const files = (await readdir(traceDir)).filter((f) => f.includes('error-timeout'))
-      assert.equal(files.length, 2)
+      assert.equal(files.length, 1)
       const trace = JSON.parse(await readFile(join(traceDir, files[0]), 'utf8'))
       assert.equal(trace.telemetry.timeoutKind, 'ttfb')
       assert.equal(trace.telemetry.chunkCount, 0)
