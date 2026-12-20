@@ -1139,4 +1139,25 @@ describe('GeminiEnterpriseAdapter auto-compaction', () => {
       await rm(traceDir, { recursive: true, force: true })
     }
   })
+
+  it('compactedPrompt preserves earlier AGENTS.md content from read tool-results and early user reminders', () => {
+    const allMessages = [
+      { role: 'user', content: 'Start task' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: { file_path: 'AGENTS.md' } }],
+      },
+      { role: 'tool', toolCallId: 'c1', content: '# AGENTS.md\nAlways run npm run check before pushing.' },
+      { role: 'assistant', content: 'Read AGENTS.md.' },
+      { role: 'user', content: 'Continue after compaction' },
+    ]
+    const recent = [allMessages[4]]
+    const prompt = compactedPrompt('Summary of work', recent, allMessages, [], 'Base system')
+    assert.ok(prompt.includes('# Workspace instructions (AGENTS.md)'))
+    assert.ok(prompt.includes('Always run npm run check before pushing.'))
+
+    // Does not duplicate if AGENTS.md is already in system
+    const deduped = compactedPrompt('Summary of work', recent, allMessages, [], 'Base system with AGENTS.md rules')
+    assert.ok(!deduped.includes('# Workspace instructions (AGENTS.md)'))
+  })
 })
